@@ -150,6 +150,55 @@
 .chat-speaker { font: 700 10px/1.3 var(--mono-font); opacity: .82; }
 .chat-tool { padding: 5px 8px; font-size: 12px; color: var(--muted); border-left: 1px solid var(--line); content-visibility: auto; contain-intrinsic-size: auto 34px; }
 .chat-tool p, .chat-tool summary { overflow-wrap: anywhere; }
+.chat-inline-image-row {
+  margin: 6px 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 108px;
+}
+.chat-inline-image-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 10px 4px 4px;
+  border: 1px solid var(--line);
+  background: var(--surface-live);
+  color: var(--bone);
+  max-width: 100%;
+  transition: border-color 140ms ease-out, transform 140ms ease-out;
+}
+.chat-inline-image-btn:hover { border-color: var(--bone); }
+.chat-inline-image-btn:active { transform: scale(.985); }
+.chat-inline-image-btn img {
+  width: 88px;
+  height: 88px;
+  object-fit: cover;
+  display: block;
+  flex: none;
+}
+.chat-inline-image-meta {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  text-align: left;
+}
+.chat-inline-image-meta strong {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-inline-image-meta small {
+  font-size: 11px;
+  color: var(--muted);
+}
+.chat-inline-image-expand {
+  color: var(--muted);
+  margin-inline-start: 2px;
+}
+.chat-inline-image-btn:hover .chat-inline-image-expand { color: var(--bone); }
 .chat-sheet summary { min-height: 26px; cursor: pointer; }
 .chat-sheet pre { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 var(--mono-font); }
 
@@ -511,7 +560,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .chat-approval-seal, .chat-send::before, .chat-send-icon, .chat-pin-icon, .chat-attachment-progress { transition: none; }
+  .chat-approval-seal, .chat-send::before, .chat-send-icon, .chat-pin-icon, .chat-attachment-progress, .chat-inline-image-btn { transition: none; }
   .chat-sheet [data-busy] .chat-icon, .chat-send:not(:disabled) .chat-send-icon::after, .chat-attachment-chip { animation: none; }
   .chat-send:not(:disabled):active .chat-send-icon { transform: none; }
   .chat-direct-api .api-icon { transition: none; }

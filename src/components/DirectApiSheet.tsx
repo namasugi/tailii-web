@@ -502,7 +502,7 @@ export function DirectApiSheet(props: Props) {
                 <Show when={files().length > 0}>
                   <ul class="direct-api-files" aria-label={t("追加した添付", "Attached files")}>
                     <For each={files()}>{(file, index) => <li>
-                      <ApiIcon name={file.kind === "image" ? "photo" : "file-text"} size={16} /><span>{file.name}</span>
+                      <DirectApiFileThumb file={file} /><span>{file.name}</span>
                       <button type="button" class="direct-api-icon-button" disabled={locked()}
                         aria-label={t(`${file.name}を外す`, `Remove ${file.name}`)} title={t(`${file.name}を外す`, `Remove ${file.name}`)}
                         onClick={() => setFiles(value => value.filter((_, position) => position !== index()))}>
@@ -717,6 +717,34 @@ export function DirectApiSheet(props: Props) {
         </Show>
       </div>
     </Sheet>
+  );
+}
+
+function DirectApiFileThumb(props: { file: DirectApiInput }) {
+  const [url, setUrl] = createSignal<string>();
+  const [failed, setFailed] = createSignal(false);
+
+  createEffect(
+    () => props.file.kind === "image" && "file" in props.file ? props.file.file : undefined,
+    (localFile) => {
+      setFailed(false);
+      if (!localFile || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+        setUrl(undefined);
+        return;
+      }
+      const objectUrl = URL.createObjectURL(localFile);
+      setUrl(objectUrl);
+      return () => {
+        URL.revokeObjectURL(objectUrl);
+      };
+    },
+  );
+
+  const visibleUrl = () => !failed() ? url() : undefined;
+  return (
+    <Show when={visibleUrl()} fallback={<ApiIcon name={props.file.kind === "image" ? "photo" : "file-text"} size={16} />}>
+      {src => <img class="direct-api-file-thumb" src={src()} alt={props.file.name} onError={() => setFailed(true)} />}
+    </Show>
   );
 }
 

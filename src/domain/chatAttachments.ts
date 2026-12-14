@@ -15,6 +15,11 @@ export interface ChatInlineImage {
   mimeType: string;
 }
 
+export interface ChatUploadResult {
+  path: string;
+  thumbnail?: string;
+}
+
 export interface PendingChatAttachment {
   id: string;
   name: string;
@@ -141,7 +146,7 @@ export async function uploadChatFile(
   isImage: boolean,
   signal: AbortSignal,
   onProgress?: (ratio: number) => void,
-): Promise<string> {
+): Promise<ChatUploadResult> {
   if (!file.size || file.size > MAX_CHAT_UPLOAD_BYTES) {
     throw new Error(t("添付は1バイト以上25MB以下のファイルを選んでください。", "Choose an attachment between 1 byte and 25 MB."));
   }
@@ -173,7 +178,7 @@ export async function uploadChatFile(
     }
     const done = await exchange({ action: "finish" });
     if (!done.path) throw new Error();
-    return done.path;
+    return done.thumbnail ? { path: done.path, thumbnail: done.thumbnail } : { path: done.path };
   } catch (error) {
     try { client.send({ type: "web_chat_upload_request", v, id: client.makeId(), uploadId, action: "cancel" }); }
     catch { /* 切断時はサーバー側リレーで掃除する。 */ }

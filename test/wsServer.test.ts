@@ -7,6 +7,7 @@ import { PassThrough } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
+import { createImageThumbnailRelay } from "../server/imageThumbnailRelay.js";
 import {
   createHostEngineBridge,
   createNdjsonOutput,
@@ -415,5 +416,37 @@ process.stdout.write(JSON.stringify({ pid: process.pid }) + "\\n");
     const code = await closed;
     expect(code).toBe(1011);
     expect(log).toHaveBeenCalledWith(expect.stringContaining("--host-cli"));
+  });
+
+  it("エンジン出力の HEIC サムネイルを PNG に変換し、再接続時もキャッシュを共有する", async () => {
+    const heicHeader = Buffer.alloc(20);
+    heicHeader.writeUInt32BE(20, 0);
+    heicHeader.write("ftypheic", 4, "ascii");
+    heicHeader.write("tailii12", 12, "ascii");
+    const heicBase64 = heicHeader.toString("base64");
+    const pngBase64 = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]).toString("base64");
+    const convertHeicToPng = vi.fn(async () => pngBase64);
+    const imageThumbnails = createImageThumbnailRelay({ convertHeicToPng });
+
+    const { port } = await start({
+      imageThumbnails,
+      createEngine: async ({ output }) => {
+        output.write(JSON.stringify({
+          type: "image_available", v: 2, id: "att-1-0", path: "/tmp/shot.heic", mime: "image/heic", thumbnail: heicBase64,
+        }) + "\n");
+      },
+    });
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const ws = connect(port, ORIGINS[0]);
+      const [data] = await once(ws, "message");
+      const msg = JSON.parse(data.toString()) as { type: string; thumbnail: string };
+      expect(msg.type).toBe("image_available");
+      expect(msg.thumbnail).toBe(pngBase64);
+      const closed = waitForClose(ws);
+      ws.close();
+      await closed;
+    }
+    expect(convertHeicToPng).toHaveBeenCalledTimes(1);
   });
 });

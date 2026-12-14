@@ -7,7 +7,7 @@ import {
   makePastedTextFile, MAX_CHAT_ATTACHMENTS, MAX_CHAT_UPLOAD_BYTES, prepareChatImage,
   type PendingChatAttachment,
 } from "../domain/chatAttachments";
-import type { ChatReviewReceipt } from "../domain/chatTimeline";
+import type { ChatReviewReceipt, ChatRow } from "../domain/chatTimeline";
 import { stripTerminalControls } from "../domain/panePreview";
 import { reviewReasonLabel } from "../domain/reviewCards";
 import type { SessionListItem } from "../domain/sessionFilters";
@@ -183,7 +183,7 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
     for (const controller of uploadControllers.values()) controller.abort();
     uploadControllers.clear();
     for (const item of attachments()) {
-      if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      revokeBlobUrl(item.previewUrl);
     }
   });
 
@@ -209,8 +209,17 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
     };
   });
 
-  function updateAttachment(id: string, patch: Partial<PendingChatAttachment>): void {
-    setAttachments(list => list.map(item => item.id === id ? { ...item, ...patch } : item));
+  function updateAttachment(id: string, patch: Partial<PendingChatAttachment>): boolean {
+    let found = false;
+    setAttachments(list => list.map(item => {
+      if (item.id !== id) return item;
+      found = true;
+      if ("previewUrl" in patch && item.previewUrl !== patch.previewUrl) {
+        revokeBlobUrl(item.previewUrl);
+      }
+      return { ...item, ...patch };
+    }));
+    return found;
   }
 
   function removeAttachment(id: string): void {
@@ -218,7 +227,7 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
     uploadControllers.delete(id);
     setAttachments(list => {
       const target = list.find(item => item.id === id);
-      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      revokeBlobUrl(target?.previewUrl);
       return list.filter(item => item.id !== id);
     });
     if (previewPasted()?.id === id) setPreviewPasted(undefined);
@@ -273,15 +282,24 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
         try {
           const prepared = image ? await prepareChatImage(rawFile) : { uploadFile: rawFile, inlineImage: undefined };
           if (controller.signal.aborted) return;
-          const remotePath = await chat.uploadAttachment(
+          if (image && prepared.uploadFile !== rawFile && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+            const convertedUrl = URL.createObjectURL(prepared.uploadFile);
+            if (!updateAttachment(id, { previewUrl: convertedUrl, bytes: prepared.uploadFile.size })) {
+              revokeBlobUrl(convertedUrl);
+              return;
+            }
+          }
+          const uploaded = await chat.uploadAttachment(
             prepared.uploadFile, image, controller.signal,
             progress => updateAttachment(id, { progress }),
           );
           if (controller.signal.aborted) return;
+          const serverPreviewUrl = uploaded.thumbnail ? decodeBase64ImageUrl(uploaded.thumbnail) : undefined;
           updateAttachment(id, {
-            remotePath,
+            remotePath: uploaded.path,
             bytes: prepared.uploadFile.size,
             inlineImage: prepared.inlineImage,
+            ...(serverPreviewUrl ? { previewUrl: serverPreviewUrl } : {}),
             status: "ready",
             progress: 1,
           });
@@ -365,7 +383,7 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
         const sentIds = new Set(attached.map(item => item.id));
         setAttachments(list => {
           for (const item of list) {
-            if (sentIds.has(item.id) && item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+            if (sentIds.has(item.id)) revokeBlobUrl(item.previewUrl);
           }
           return list.filter(item => !sentIds.has(item.id));
         });
@@ -515,10 +533,10 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
           }
           if (cur.kind === "image") {
             const img = () => (row() as Extract<typeof cur, { kind: "image" }>).image;
-            const thumbUrl = createMemo(() => decodeBase64ImageUrl(img().thumbnail, img().mime));
             return (
-              <li class="chat-inline-image-row">
-                <button type="button" class="chat-inline-image-btn" onClick={() => {
+              <ChatInlineImageRow
+                image={img()}
+                onOpen={() => {
                   const all = chat.rows().flatMap(entry => entry.kind === "image" ? [{
                     id: entry.image.id,
                     title: basenameFromPath(entry.image.path),
@@ -529,20 +547,8 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
                   }] : []);
                   const idx = Math.max(0, all.findIndex(entry => entry.id === img().id));
                   props.onOpenImages?.(all, idx, `chat:${props.item.key}`);
-                }}>
-                  <Show when={thumbUrl()} fallback={<ApiIcon name="photo" size={26} />}>
-                    {thumb => <img src={thumb()} alt={basenameFromPath(img().path)}
-                      onError={e => { (e.currentTarget as HTMLImageElement).style.display = "none"; }} />}
-                  </Show>
-                  <span class="chat-inline-image-meta">
-                    <strong>{basenameFromPath(img().path)}</strong>
-                    <Show when={img().width && img().height}>
-                      <small class="mono">{img().width}×{img().height}</small>
-                    </Show>
-                  </span>
-                  <UiIcon name="expand" size={14} class="chat-inline-image-expand" />
-                </button>
-              </li>
+                }}
+              />
             );
           }
           if (cur.kind === "review") {
@@ -644,7 +650,12 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
                           if (entry.kind === "pastedText") setPreviewPasted(entry);
                           else if (entry.kind === "image" && props.onOpenImages) {
                             if (entry.remotePath) {
-                              props.onOpenImages([{ id: `path:${entry.remotePath}`, title: entry.name, path: entry.remotePath }], 0);
+                              props.onOpenImages([{
+                                id: `path:${entry.remotePath}`,
+                                title: entry.name,
+                                path: entry.remotePath,
+                                thumbnailUrl: entry.previewUrl?.startsWith("data:") ? entry.previewUrl : undefined,
+                              }], 0);
                             } else if (entry.previewUrl) {
                               props.onOpenImages([{ id: entry.id, title: entry.name, directUrl: entry.previewUrl }], 0);
                             }
@@ -654,15 +665,7 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
                           ? t(`${current().name} の内容を確認`, `Inspect contents of ${current().name}`)
                           : current().name}
                         title={current().error ?? `${current().name} (${formatAttachmentBytes(current().bytes)})`}>
-                        <Show when={current().previewUrl} fallback={
-                          <div class="chat-attachment-file">
-                            <ApiIcon name={current().kind === "pastedText" ? "file-text" : "paperclip"} size={18} />
-                            <span class="chat-attachment-name">{current().name}</span>
-                            <small class="mono">{formatAttachmentBytes(current().bytes)}</small>
-                          </div>
-                        }>
-                          {url => <img src={url()} alt={current().name} />}
-                        </Show>
+                        <AttachmentChipPreview item={current()} />
                         <Show when={current().status === "uploading"}>
                           <span class="chat-attachment-progress" style={{ transform: `scaleX(${Math.max(0.08, current().progress)})` }} />
                           <span class="chat-attachment-badge mono">{Math.round(current().progress * 100)}%</span>
@@ -775,6 +778,57 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
       </Sheet>
     )}</Show>
     </>
+  );
+}
+
+function revokeBlobUrl(url?: string): void {
+  if (url && url.startsWith("blob:")) URL.revokeObjectURL(url);
+}
+
+function ChatInlineImageRow(props: {
+  image: Extract<ChatRow, { kind: "image" }>["image"];
+  onOpen: () => void;
+}) {
+  const thumbUrl = createMemo(() => decodeBase64ImageUrl(props.image.thumbnail, props.image.mime));
+  const [failed, setFailed] = createSignal(false);
+  createEffect(() => thumbUrl(), () => {
+    setFailed(false);
+  });
+  const visibleThumb = () => !failed() ? thumbUrl() : undefined;
+  return (
+    <li class="chat-inline-image-row">
+      <button type="button" class="chat-inline-image-btn" onClick={props.onOpen}>
+        <Show when={visibleThumb()} fallback={<ApiIcon name="photo" size={26} />}>
+          {thumb => <img src={thumb()} alt={basenameFromPath(props.image.path)} onError={() => setFailed(true)} />}
+        </Show>
+        <span class="chat-inline-image-meta">
+          <strong>{basenameFromPath(props.image.path)}</strong>
+          <Show when={props.image.width && props.image.height}>
+            <small class="mono">{props.image.width}×{props.image.height}</small>
+          </Show>
+        </span>
+        <UiIcon name="expand" size={14} class="chat-inline-image-expand" />
+      </button>
+    </li>
+  );
+}
+
+function AttachmentChipPreview(props: { item: PendingChatAttachment }) {
+  const [failed, setFailed] = createSignal(false);
+  createEffect(() => props.item.previewUrl, () => {
+    setFailed(false);
+  });
+  const visibleUrl = () => !failed() ? props.item.previewUrl : undefined;
+  return (
+    <Show when={visibleUrl()} fallback={
+      <div class="chat-attachment-file">
+        <ApiIcon name={props.item.kind === "pastedText" ? "file-text" : props.item.kind === "image" ? "photo" : "paperclip"} size={18} />
+        <span class="chat-attachment-name">{props.item.name}</span>
+        <small class="mono">{formatAttachmentBytes(props.item.bytes)}</small>
+      </div>
+    }>
+      {url => <img src={url()} alt={props.item.name} onError={() => setFailed(true)} />}
+    </Show>
   );
 }
 

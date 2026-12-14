@@ -459,8 +459,17 @@
   font-size: 12px;
   overflow-wrap: anywhere;
 }
-.direct-api-files li { min-height: 44px; padding-inline-start: 8px; background: var(--bg); }
+.direct-api-files li { min-height: 44px; padding-block: 4px; padding-inline-start: 8px; background: var(--bg); }
 .direct-api-files li > span:not(.api-icon) { flex: 1; min-width: 0; }
+.direct-api-file-thumb {
+  width: 36px;
+  height: 36px;
+  flex: none;
+  object-fit: cover;
+  display: block;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
 .direct-api-sent-files { margin: 0; }
 
 .direct-api-thread-heading {

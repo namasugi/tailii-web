@@ -71,6 +71,23 @@ function EntryKindIcon(props: { kind: string; size?: number }) {
   }
 }
 
+function FilePreviewImage(props: { url: string; path: string; onExpand: () => void }) {
+  const [failed, setFailed] = createSignal(false);
+  createEffect(() => props.url, () => {
+    setFailed(false);
+  });
+  return (
+    <div class="fb-image-box">
+      <Show when={!failed()} fallback={<ApiIcon name="photo" size={28} />}>
+        <img src={props.url} alt={basenameFromPath(props.path)} onError={() => setFailed(true)} />
+      </Show>
+      <button type="button" class="action-button fb-icon-label-btn" onClick={props.onExpand}>
+        <UiIcon name="expand" size={15} /><span>{t("拡大", "Expand")}</span>
+      </button>
+    </div>
+  );
+}
+
 export function FileBrowserSheet(props: FileBrowserSheetProps) {
   const [copiedMsg, setCopiedMsg] = createSignal<string>();
   const [visibleLines, setVisibleLines] = createSignal(INITIAL_VISIBLE_LINES);
@@ -434,16 +451,16 @@ export function FileBrowserSheet(props: FileBrowserSheetProps) {
                           <p class="muted mono fb-truncated">{t("256 KB まで", "Up to 256 KB")}</p>
                         </Show>
                       </Show>
-                      <Show when={file().kind === "image" && file().imageUrl}>
-                        <div class="fb-image-box">
-                          <img src={file().imageUrl} alt={basenameFromPath(file().path)}
-                            onError={e => { (e.currentTarget as HTMLImageElement).style.display = "none"; }} />
-                          <button type="button" class="action-button fb-icon-label-btn" onClick={() => {
-                            props.onOpenImages([{ id: `file:${file().path}`, title: basenameFromPath(file().path), path: file().path, thumbnailUrl: file().imageUrl }], 0);
-                          }}>
-                            <UiIcon name="expand" size={15} /><span>{t("拡大", "Expand")}</span>
-                          </button>
-                        </div>
+                      <Show when={file().kind === "image" ? file().imageUrl : undefined}>
+                        {url => (
+                          <FilePreviewImage
+                            url={url()}
+                            path={file().path}
+                            onExpand={() => {
+                              props.onOpenImages([{ id: `file:${file().path}`, title: basenameFromPath(file().path), path: file().path, thumbnailUrl: file().imageUrl }], 0);
+                            }}
+                          />
+                        )}
                       </Show>
                       <Show when={file().kind === "binary" || file().kind === "tooLarge"}>
                         <div class="fb-binary-card">

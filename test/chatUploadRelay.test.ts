@@ -128,4 +128,55 @@ describe("chatUploadRelay", () => {
     expect(finishRes?.type).toBe("web_chat_upload_response");
     expect(finishRes?.path).toBeTruthy();
   });
+
+  it("HEIC/HEIF アップロード完了時に thumbnail を返し、非 HEIC や変換失敗時は省略する", async () => {
+    expect(sanitizeUploadFilename("photo.heif", true)).toMatch(/^img-[0-9a-f]{8}\.heif$/);
+    const dir = await makeTempUploadDir();
+    const pngStub = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString("base64");
+
+    async function runUpload(name: string, isImage: boolean, maker: (filePath: string) => Promise<string | undefined>) {
+      const lines: string[] = [];
+      let notify: (() => void) | undefined;
+      const waitReply = () => new Promise<void>(resolve => { notify = resolve; });
+      const controller = new AbortController();
+      const relay = createChatUploadRelay({
+        sendLine: line => { lines.push(line); notify?.(); notify = undefined; },
+        signal: controller.signal,
+      }, dir, maker);
+      const uploadId = "e".repeat(32);
+      const payload = Buffer.from("fake-image-bytes", "utf8");
+
+      let next = waitReply();
+      relay.fromBrowser(JSON.stringify({ type: "web_chat_upload_request", v: 2, id: "web-1", uploadId, action: "start", bytes: payload.length, name, isImage }));
+      await next;
+      next = waitReply();
+      relay.fromBrowser(JSON.stringify({ type: "web_chat_upload_request", v: 2, id: "web-2", uploadId, action: "chunk", offset: 0, data: payload.toString("base64") }));
+      await next;
+      next = waitReply();
+      relay.fromBrowser(JSON.stringify({ type: "web_chat_upload_request", v: 2, id: "web-3", uploadId, action: "finish" }));
+      await next;
+      await relay.drained();
+      return JSON.parse(lines.at(-1)!) as { type: string; path?: string; thumbnail?: string };
+    }
+
+    const called: string[] = [];
+    const heicRes = await runUpload("IMG_001.HEIC", true, async (filePath) => {
+      called.push(filePath);
+      return pngStub;
+    });
+    expect(heicRes.type).toBe("web_chat_upload_response");
+    expect(heicRes.path).toMatch(/\.heic$/);
+    expect(heicRes.thumbnail).toBe(pngStub);
+    expect(called).toEqual([heicRes.path]);
+
+    const heifRes = await runUpload("IMG_002.heif", true, async () => undefined);
+    expect(heifRes.path).toMatch(/\.heif$/);
+    expect("thumbnail" in heifRes).toBe(false);
+
+    let pngCalled = false;
+    const pngRes = await runUpload("shot.png", true, async () => { pngCalled = true; return pngStub; });
+    expect(pngRes.path).toMatch(/\.png$/);
+    expect("thumbnail" in pngRes).toBe(false);
+    expect(pngCalled).toBe(false);
+  });
 });

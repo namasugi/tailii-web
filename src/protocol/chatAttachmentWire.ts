@@ -6,7 +6,7 @@ export type ChatUploadAction =
 
 export type ChatAttachmentWire =
   | ({ type: "web_chat_upload_request"; v: number; id: string; uploadId: string } & ChatUploadAction)
-  | { type: "web_chat_upload_response"; v: number; id: string; uploadId: string; path?: string };
+  | { type: "web_chat_upload_response"; v: number; id: string; uploadId: string; path?: string; thumbnail?: string };
 
 export const chatAttachmentWireTypes = [
   "web_chat_upload_request",
@@ -20,7 +20,8 @@ export function isChatAttachmentWireType(type: unknown): type is typeof chatAtta
 export function isChatAttachmentWireMessage(value: Record<string, unknown>): boolean {
   if (value.type === "web_chat_upload_response") {
     return typeof value.id === "string" && typeof value.uploadId === "string"
-      && (value.path === undefined || typeof value.path === "string");
+      && (value.path === undefined || typeof value.path === "string")
+      && (value.thumbnail === undefined || typeof value.thumbnail === "string");
   }
   return value.type === "web_chat_upload_request" && typeof value.id === "string" && typeof value.uploadId === "string";
 }

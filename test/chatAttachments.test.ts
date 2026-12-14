@@ -45,9 +45,34 @@ describe("chatAttachments", () => {
     } as unknown as Pick<WsClient, "request" | "send" | "makeId">;
     const file = new File(["abc"], "a.txt", { type: "text/plain" });
     const progress: number[] = [];
-    const path = await uploadChatFile(client, 2, file, false, new AbortController().signal, p => progress.push(p));
-    expect(path).toBe("/Users/me/.tailii/uploads/up-12345678-a.txt");
+    const uploaded = await uploadChatFile(client, 2, file, false, new AbortController().signal, p => progress.push(p));
+    expect(uploaded).toEqual({ path: "/Users/me/.tailii/uploads/up-12345678-a.txt" });
     expect(sent.map(m => (m as { action: string }).action)).toEqual(["start", "chunk", "finish"]);
     expect(progress).toEqual([1]);
+  });
+
+  it("uploadChatFile が finish 応答の thumbnail をそのまま返す", async () => {
+    let seq = 0;
+    const client = {
+      makeId: () => `web-${++seq}`,
+      send: vi.fn(),
+      request: vi.fn(async (msg: ControlMessage) => {
+        const upload = msg as Extract<ControlMessage, { type: "web_chat_upload_request" }>;
+        return {
+          type: "web_chat_upload_response" as const,
+          v: 2,
+          id: upload.id,
+          uploadId: upload.uploadId,
+          path: upload.action === "finish" ? "/Users/me/.tailii/uploads/img-12345678.heic" : undefined,
+          thumbnail: upload.action === "finish" ? "iVBORw0KGgo=" : undefined,
+        };
+      }),
+    } as unknown as Pick<WsClient, "request" | "send" | "makeId">;
+    const file = new File(["heic"], "photo.heic", { type: "image/heic" });
+    const uploaded = await uploadChatFile(client, 2, file, true, new AbortController().signal);
+    expect(uploaded).toEqual({
+      path: "/Users/me/.tailii/uploads/img-12345678.heic",
+      thumbnail: "iVBORw0KGgo=",
+    });
   });
 });

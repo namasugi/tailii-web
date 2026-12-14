@@ -11,6 +11,7 @@ import WebSocket, { WebSocketServer, type RawData } from "ws";
 import { createApprovalRelay } from "./approvalRelay.js";
 import { createChatUploadRelay, pruneChatUploads } from "./chatUploadRelay.js";
 import { createDirectApiUploadRelay, pruneDirectApiUploads } from "./directApiUploadRelay.js";
+import { createImageThumbnailRelay, type ImageThumbnailRelay } from "./imageThumbnailRelay.js";
 import { createMediaStreamRegistry } from "./mediaStreamRelay.js";
 import { relayReviewDrawing } from "./reviewDrawingRelay.js";
 import { createTunnelProxyRegistry } from "./tunnelProxy.js";
@@ -308,6 +309,8 @@ interface WebServerOptions extends HostEngineOptions, OriginOptions {
   createEngine?: CreateEngine;
   createApproval?: (session: string, streams: EngineStreams) => Promise<void>;
   apiUploadDirectory?: string;
+  imageThumbnails?: ImageThumbnailRelay;
+  makeHeicThumbnail?: (filePath: string) => Promise<string | undefined>;
 }
 
 interface RunningWebServer {
@@ -359,6 +362,7 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
   const connections = new Set<Promise<void>>();
   const alive = new WeakSet<WebSocket>();
   const mediaRegistry = createMediaStreamRegistry();
+  const imageThumbnails = options.imageThumbnails ?? createImageThumbnailRelay();
   let listeningPort: number | undefined;
   const tunnelRegistry = createTunnelProxyRegistry(() => listeningPort);
   let closing = false;
@@ -509,12 +513,18 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
         forward(line: string) { if (!input.write(line + "\n")) ws.pause(); },
       };
       const apiUploads = createDirectApiUploadRelay({ sendLine, signal: controller.signal }, options.apiUploadDirectory);
-      const chatUploads = createChatUploadRelay({ sendLine, signal: controller.signal }, options.apiUploadDirectory);
+      const chatUploads = createChatUploadRelay(
+        { sendLine, signal: controller.signal },
+        options.apiUploadDirectory,
+        options.makeHeicThumbnail,
+      );
       const mediaRelay = mediaRegistry.createConnectionRelay({ sendLine, signal: controller.signal });
       const tunnelRelay = tunnelRegistry.createConnectionRelay({ sendLine, signal: controller.signal });
-      const output = createNdjsonOutput((line) => {
+      const output = createNdjsonOutput(async (line) => {
         approvals.observeEngine(line);
-        return sendLine(line);
+        const transformed = await imageThumbnails.transformEngineLine(line, controller.signal);
+        if (controller.signal.aborted) return;
+        return sendLine(transformed);
       });
       input.on("error", (error) => {
         log("ホストエンジンへの入力に失敗しました: " + errorMessage(error));

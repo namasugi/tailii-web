@@ -12,6 +12,19 @@ export interface ImagePreviewSheetProps {
   onMinimize: () => void;
 }
 
+function ImagePreviewTabThumb(props: { url?: string; title: string }) {
+  const [failed, setFailed] = createSignal(false);
+  createEffect(() => props.url, () => {
+    setFailed(false);
+  });
+  const visibleUrl = () => !failed() ? props.url : undefined;
+  return (
+    <Show when={visibleUrl()} fallback={<ApiIcon name="photo" size={15} />}>
+      {url => <img src={url()} alt={props.title} onError={() => setFailed(true)} />}
+    </Show>
+  );
+}
+
 export function ImagePreviewSheet(props: ImagePreviewSheetProps) {
   const [scale, setScale] = createSignal(1);
   const [offset, setOffset] = createSignal({ x: 0, y: 0 });
@@ -264,9 +277,7 @@ export function ImagePreviewSheet(props: ImagePreviewSheetProps) {
               <div class="image-preview-tab" data-active={active() ? "true" : undefined}>
                 <button type="button" role="tab" aria-selected={active() ? "true" : "false"}
                   onClick={() => props.store.selectTab(entry.id)}>
-                  <Show when={thumb()} fallback={<ApiIcon name="photo" size={15} />}>
-                    {url => <img src={url()} alt={entry.title} />}
-                  </Show>
+                  <ImagePreviewTabThumb url={thumb()} title={entry.title} />
                   <span>{entry.title}</span>
                 </button>
                 <button type="button" class="image-preview-tab-close" aria-label={t(`${entry.title} を閉じる`, `Close ${entry.title}`)}

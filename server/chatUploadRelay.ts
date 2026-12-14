@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { link, lstat, mkdir, open, opendir, realpath, unlink, type FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, extname, join } from "node:path";
+import { createSipsFileThumbnailer } from "./imageThumbnailRelay.js";
 
 const uploadDirectory = join(homedir(), ".tailii", "uploads");
 const maxBytes = 25_000_000;
@@ -37,7 +38,7 @@ export function sanitizeUploadFilename(raw: string, isImage: boolean): string {
   const base = raw.replace(/^.*[/\\]/, "").replace(/[\u0000-\u001f\u007f]/gu, "").trim();
   if (isImage) {
     const ext = extname(base).toLowerCase().replace(/[^a-z0-9]/g, "");
-    const safeExt = ["jpg", "jpeg", "png", "gif", "webp", "heic", "avif"].includes(ext) ? (ext === "jpeg" ? "jpg" : ext) : "jpg";
+    const safeExt = ["jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "avif"].includes(ext) ? (ext === "jpeg" ? "jpg" : ext) : "jpg";
     return `img-${token}.${safeExt}`;
   }
   const cleaned = base.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "").slice(0, 72) || "file";
@@ -75,6 +76,7 @@ export async function pruneChatUploads(directory = uploadDirectory, now = Date.n
 export function createChatUploadRelay(
   { sendLine, signal }: { sendLine: (line: string) => void | Promise<void>; signal: AbortSignal },
   directory = uploadDirectory,
+  makeHeicThumbnail: (filePath: string) => Promise<string | undefined> = createSipsFileThumbnailer(),
 ) {
   let upload: ChatUpload | undefined;
   let busy: Promise<void> | undefined;
@@ -99,7 +101,7 @@ export function createChatUploadRelay(
     void Promise.resolve(busy).finally(discard);
   }, { once: true });
 
-  async function perform(request: Record<string, unknown>, uploadId: string): Promise<string | undefined> {
+  async function perform(request: Record<string, unknown>, uploadId: string): Promise<{ path: string; thumbnail?: string } | undefined> {
     signal.throwIfAborted();
     if (request.action === "cancel") {
       if (upload?.id === uploadId) await discard();
@@ -134,7 +136,12 @@ export function createChatUploadRelay(
     await link(current.path, target);
     await unlink(current.path).catch(() => {});
     upload = undefined;
-    return target;
+    let thumbnail: string | undefined;
+    if (!signal.aborted && /\.(?:heic|heif)$/i.test(target)) {
+      const produced = await makeHeicThumbnail(target).catch(() => undefined);
+      if (produced) thumbnail = produced;
+    }
+    return { path: target, thumbnail };
   }
 
   async function sendError(v: number, id: string): Promise<void> {
@@ -161,7 +168,7 @@ export function createChatUploadRelay(
     const prior = busy ?? Promise.resolve();
     busyIsCancel = isCancel;
     const task: Promise<void> = prior.then(() => perform(request, uploadId))
-      .then(path => ({ ok: true as const, path }), async () => {
+      .then(finish => ({ ok: true as const, path: finish?.path, thumbnail: finish?.thumbnail }), async () => {
         if (!isCancel) await discard();
         return { ok: false as const };
       }).then(result => {
@@ -173,7 +180,9 @@ export function createChatUploadRelay(
         if (signal.aborted) return;
         if (result.ok) {
           void Promise.resolve(sendLine(JSON.stringify({
-            type: "web_chat_upload_response", v, id, uploadId, path: result.path,
+            type: "web_chat_upload_response", v, id, uploadId,
+            ...(result.path !== undefined ? { path: result.path } : {}),
+            ...(result.thumbnail ? { thumbnail: result.thumbnail } : {}),
           }))).catch(() => {});
         } else {
           void sendError(v, id).catch(() => {});

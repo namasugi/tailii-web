@@ -1,6 +1,6 @@
 import { createSignal } from "solid-js";
 import { t } from "../i18n/locale";
-import { uploadChatFile, type ChatInlineImage } from "../domain/chatAttachments";
+import { uploadChatFile, type ChatInlineImage, type ChatUploadResult } from "../domain/chatAttachments";
 import { ChatTimeline, type ChatRow } from "../domain/chatTimeline";
 import { apiAgentError, initialApiAgentConfig, matchesApiAgentStatus } from "../domain/apiAgent";
 import type { ApiAgentRouteSwitchResult, ApiAgentRouteSwitchWork } from "../domain/apiAgentHandoff";
@@ -599,12 +599,14 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
 
   async function uploadAttachment(
     file: File, isImage: boolean, signal: AbortSignal, onProgress?: (ratio: number) => void,
-  ): Promise<string> {
+  ): Promise<ChatUploadResult> {
     if (isDemo()) {
       onProgress?.(1);
       const safe = (file.name || (isImage ? "image.jpg" : "file")).replace(/[^A-Za-z0-9._-]/g, "_") || "file";
       const token = newSessionName().slice(-8);
-      return isImage ? `/Users/demo/.tailii/uploads/img-${token}.jpg` : `/Users/demo/.tailii/uploads/up-${token}-${safe}`;
+      return {
+        path: isImage ? `/Users/demo/.tailii/uploads/img-${token}.jpg` : `/Users/demo/.tailii/uploads/up-${token}-${safe}`,
+      };
     }
     const client = socket();
     if (!client) throw new Error(t("ホストに接続していません。", "Not connected to host."));

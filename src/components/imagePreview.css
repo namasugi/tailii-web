@@ -161,57 +161,7 @@
 }
 .image-preview-nav:disabled { opacity: .2; }
 
-.chat-inline-image-row {
-  margin: 6px 0;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 108px;
-}
-.chat-inline-image-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  padding: 4px 10px 4px 4px;
-  border: 1px solid var(--line);
-  background: var(--surface-live);
-  color: var(--bone);
-  max-width: 100%;
-  transition: border-color 140ms ease-out, transform 140ms ease-out;
-}
-.chat-inline-image-btn:hover { border-color: var(--bone); }
-.chat-inline-image-btn:active { transform: scale(.985); }
-.chat-inline-image-btn img {
-  width: 88px;
-  height: 88px;
-  object-fit: cover;
-  display: block;
-  flex: none;
-}
-.chat-inline-image-meta {
-  display: grid;
-  gap: 2px;
-  min-width: 0;
-  text-align: left;
-}
-.chat-inline-image-meta strong {
-  font-size: 12px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.chat-inline-image-meta small {
-  font-size: 11px;
-  color: var(--muted);
-}
-.chat-inline-image-expand {
-  color: var(--muted);
-  margin-inline-start: 2px;
-}
-.chat-inline-image-btn:hover .chat-inline-image-expand { color: var(--bone); }
-
 @media (prefers-reduced-motion: reduce) {
   .image-preview-hd-bar, .image-preview-zoom-pill { animation: none; }
-  .image-preview-img, .image-preview-tab, .image-preview-nav, .chat-inline-image-btn { transition: none; }
+  .image-preview-img, .image-preview-tab, .image-preview-nav { transition: none; }
 }
