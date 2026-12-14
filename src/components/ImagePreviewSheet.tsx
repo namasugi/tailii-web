@@ -30,7 +30,9 @@ export function ImagePreviewSheet(props: ImagePreviewSheetProps) {
   const [offset, setOffset] = createSignal({ x: 0, y: 0 });
   const [decodeFailed, setDecodeFailed] = createSignal(false);
   const [gesturing, setGesturing] = createSignal(false);
+  const [minimizing, setMinimizing] = createSignal(false);
   const pointers = new Map<number, { x: number; y: number }>();
+  let minimizeTimer: number | undefined;
   let imgEl: HTMLImageElement | undefined;
   let liveScale = 1;
   let liveOffset = { x: 0, y: 0 };
@@ -84,9 +86,34 @@ export function ImagePreviewSheet(props: ImagePreviewSheetProps) {
   });
 
   onCleanup(() => {
+    window.clearTimeout(minimizeTimer);
     if (transformRaf !== undefined) cancelAnimationFrame(transformRaf);
     pointers.clear();
   });
+
+  function cancelMinimize(): void {
+    if (minimizeTimer !== undefined) {
+      window.clearTimeout(minimizeTimer);
+      minimizeTimer = undefined;
+    }
+    setMinimizing(false);
+  }
+
+  function triggerMinimize(): void {
+    const reduced = typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduced) {
+      cancelMinimize();
+      props.onMinimize();
+      return;
+    }
+    if (minimizing()) return;
+    setMinimizing(true);
+    window.clearTimeout(minimizeTimer);
+    minimizeTimer = window.setTimeout(() => {
+      minimizeTimer = undefined;
+      props.onMinimize();
+    }, 185);
+  }
 
   function clampScale(next: number): number {
     return Math.max(1, Math.min(5, next));
@@ -174,7 +201,7 @@ export function ImagePreviewSheet(props: ImagePreviewSheetProps) {
           return;
         }
         if (dy >= 90 && dy > Math.abs(dx) * 1.4) {
-          props.onMinimize();
+          triggerMinimize();
           return;
         }
         if (Math.hypot(dx, dy) < 10) {
@@ -222,17 +249,19 @@ export function ImagePreviewSheet(props: ImagePreviewSheetProps) {
   return (
     <Sheet
       title={item()?.title ?? t("画像", "Image")}
-      class="image-preview-sheet"
+      class={`image-preview-sheet${minimizing() ? " image-preview-minimizing" : ""}`}
+      preventClose={minimizing()}
       swipeToDismiss="header"
       swipeDownToDismiss="header"
       onClose={() => {
+        cancelMinimize();
         if (props.store.tabs().length > 1) props.onMinimize();
         else props.store.closeAll();
       }}
       header={(dismiss) => (
         <>
           <button type="button" class="icon-button" aria-label={t("最小化", "Minimize")} title={t("最小化", "Minimize")}
-            onClick={() => props.onMinimize()}>
+            onClick={triggerMinimize}>
             <ApiIcon name="chevron-down" size={20} />
           </button>
           <div class="image-preview-title">
@@ -257,6 +286,7 @@ export function ImagePreviewSheet(props: ImagePreviewSheetProps) {
             </button>
             <button type="button" class="icon-button" aria-label={t("閉じる", "Close")} title={t("閉じる", "Close")}
               onClick={() => {
+                cancelMinimize();
                 const active = tab();
                 if (active && props.store.tabs().length > 1) props.store.closeTab(active.id);
                 else dismiss();

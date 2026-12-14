@@ -10,8 +10,10 @@ import type { SessionListItem } from "../domain/sessionFilters";
 import { validApiAgentConfig, type ApiAgentConfig, type ApiAgentStatus } from "../protocol/apiAgentWire";
 import type { ControlMessage, Decision, MessageOf, QuestionAnswer, SessionInfo } from "../protocol/messages";
 import { WireRequestError, type WsClient } from "../protocol/wsClient";
+import { createDemoWorkflow } from "../protocol/demoData";
 import { createReviewStore, visibleChatText, type ReviewOptions } from "./reviewStore";
 import { createSessionSettingsStore } from "./sessionSettingsStore";
+import { createWorkflowProgressStore } from "./workflowProgressStore";
 
 type Approval = MessageOf<"approval_request">;
 type Prompt = MessageOf<"question_prompt">;
@@ -52,8 +54,15 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
   let routeSwitch: { conversation: Conversation; lostRuntime: boolean } | undefined;
   const demoConversations = new Map<string, Conversation>();
   const demoApiStatuses = new Map<string, ApiAgentStatus>();
+  type CodexTurnSnapshot = ReturnType<typeof settings.codexTurn>;
+  type QueuedInitialMessage = { text: string; clientId: string; uncertain?: boolean; error?: string; codexTurn?: CodexTurnSnapshot; wireText?: string };
+  const pendingInitialMessages = new Map<string, QueuedInitialMessage>();
+  let pendingRetryMeta: { conversationKey: string; text: string; clientId: string; explicitRetry: boolean; codexTurn?: CodexTurnSnapshot; wireText?: string } | undefined;
+  let linkValue: ChatLink = "offline";
+  let apiStatusFreshValue = false;
   const [rows, setRows] = createSignal<ChatRow[]>([]);
-  const [link, setLink] = createSignal<ChatLink>("offline");
+  const [link, setLinkSignal] = createSignal<ChatLink>("offline");
+  const setLink = (next: ChatLink) => { linkValue = next; setLinkSignal(next); };
   const [hasMore, setHasMore] = createSignal(false);
   const [loadingMore, setLoadingMore] = createSignal(false);
   const [sending, setSending] = createSignal(false);
@@ -64,7 +73,8 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
   const [preview, setPreview] = createSignal<MessageOf<"pane_preview">>();
   const [previewFresh, setPreviewFresh] = createSignal(false);
   const [apiStatus, setApiStatus] = createSignal<ApiAgentStatus>();
-  const [apiStatusFresh, setApiStatusFresh] = createSignal(false);
+  const [apiStatusFresh, setApiStatusFreshSignal] = createSignal(false);
+  const setApiStatusFresh = (next: boolean) => { apiStatusFreshValue = next; setApiStatusFreshSignal(next); };
   const [apiPreparation, setApiPreparation] = createSignal<string>();
   const [apiConfiguring, setApiConfiguring] = createSignal(false);
   const [apiAction, setApiAction] = createSignal<"interrupt" | "sendNow">();
@@ -72,8 +82,16 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
   const [switchingRoute, setSwitchingRoute] = createSignal(false);
   const [error, setError] = createSignal<string>();
   const [outcome, setOutcome] = createSignal<string>();
-  const settings = createSessionSettingsStore(socket, version, () => link() === "ready", send, reviewOptions);
-  const review = createReviewStore(socket, version, isDemo, () => link() === "ready", send, (_text, deck) => {
+  const settings = createSessionSettingsStore(socket, version, () => linkValue === "ready", send, reviewOptions);
+  const workflow = createWorkflowProgressStore({
+    socket,
+    version,
+    isDemo,
+    sessionAgent: () => current?.item.agent,
+    sessionName: () => current?.session,
+    sendToConversation: (text) => send(text),
+  });
+  const review = createReviewStore(socket, version, isDemo, () => linkValue === "ready", send, (_text, deck) => {
     if (!current || !deck.result) return;
     current.timeline.recordReview({
       deckId: deck.deckId, cards: deck.cards.map(({ id, title }) => ({ id, title })), result: deck.result,
@@ -145,6 +163,7 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
     if (conversation?.session && client) idle(client, conversation.session);
     review.reset();
     settings.leave();
+    workflow.reset();
     setLink("offline");
     setRows([]);
     setHasMore(false);
@@ -175,6 +194,7 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
   function disconnected(): void {
     review.disconnected();
     settings.disconnected();
+    workflow.reset();
     generation++;
     heldEvents = undefined;
     attaching = false;
@@ -366,6 +386,7 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
         batchDirty = false;
         publish(conversation);
       }
+      flushInitialMessage();
       return true;
     } catch (error) {
       if (!valid()) return;
@@ -433,6 +454,9 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
     setHasMore(current.demoPage === 1);
     setLink("ready");
     publish(current);
+    const demoWorkflow = createDemoWorkflow(item.sessionId);
+    if (demoWorkflow) workflow.seedDemo(demoWorkflow.nodes, demoWorkflow.transcripts);
+    flushInitialMessage();
   }
 
   async function older(): Promise<void> {
@@ -524,11 +548,13 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
         case "session_liveness_event": case "question_prompt": case "question_dismiss": case "remote_pending_cleared":
         case "approval_request": case "web_approval_closed":
         case "codex_confirmed_permissions":
+        case "subagent_node":
           heldEvents?.push(event);
       }
       return;
     }
     settings.receive(event);
+    if (workflow.ingest(event)) return;
     switch (event.type) {
       case "pane_preview":
         if (!conversation.item.api && event.seq >= previewSequence) {
@@ -595,6 +621,188 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
     if (status.restoredTexts?.length) setApiRestore({ token: ++restoredToken, texts: status.restoredTexts });
     if (pendingApiConfig && matchesApiAgentStatus(pendingApiConfig.config, status)) pendingApiConfig.confirm(true);
     if (isDemo()) onDemoApiStatus?.(status);
+    flushInitialMessage();
+  }
+
+  function flushInitialMessage(): void {
+    const conversation = current;
+    if (!conversation || linkValue !== "ready") return;
+    if (conversation.item.api && (!apiStatusFreshValue || !latestApiStatus || latestApiStatus.state === "stopping")) return;
+    const matchKey = pendingInitialMessages.has(conversation.item.key)
+      ? conversation.item.key
+      : (conversation.session && pendingInitialMessages.has(`session:${conversation.session}`)
+        ? `session:${conversation.session}` : undefined);
+    if (!matchKey) return;
+    const queued = pendingInitialMessages.get(matchKey);
+    if (!queued) return;
+    pendingInitialMessages.delete(conversation.item.key);
+    if (conversation.session) pendingInitialMessages.delete(`session:${conversation.session}`);
+    if (queued.uncertain) {
+      // タイムアウトやホスト側 failed（Codex 配信不明含む）の初回発言は自動再送せず、
+      // タイムライン未反映なら入力欄へ戻し、手動再送時に元の clientId + explicitRetry を再利用する。
+      const alreadyInTimeline = conversation.timeline.list().some(
+        row => row.kind === "text" && row.role === "user" && visibleChatText(row.text).trim() === queued.text,
+      );
+      if (!alreadyInTimeline) {
+        pendingRetryMeta = {
+          conversationKey: conversation.item.key,
+          text: queued.text,
+          clientId: queued.clientId,
+          explicitRetry: true,
+          ...(queued.codexTurn ? { codexTurn: queued.codexTurn } : {}),
+          ...(queued.wireText ? { wireText: queued.wireText } : {}),
+        };
+        setError(queued.error
+          ? t(
+              `初回発言の送信が完了しませんでした（${queued.error}）。会話を確認し、必要なら再送してください。`,
+              `Initial message did not complete (${queued.error}). Check the conversation and resend if needed.`,
+            )
+          : t(
+              "初回発言の送信結果を確認できませんでした。会話を確認し、必要なら再送してください。",
+              "Could not confirm delivery of the initial message. Check the conversation and resend if needed.",
+            ));
+        setApiRestore({ token: ++restoredToken, texts: [queued.text] });
+      }
+      return;
+    }
+    const sentCodexTurn = conversation.item.agent === "codex" ? { ...settings.codexTurn() } : undefined;
+    const sentWireText = review.wireText(queued.text);
+    void send(queued.text, undefined, {
+      clientId: queued.clientId,
+      wireText: sentWireText,
+      ...(sentCodexTurn ? { codexTurn: sentCodexTurn } : {}),
+    }).then(sent => {
+      if (sent) return;
+      if (current === conversation) {
+        pendingRetryMeta = {
+          conversationKey: conversation.item.key,
+          text: queued.text,
+          clientId: queued.clientId,
+          explicitRetry: true,
+          wireText: sentWireText,
+          ...(sentCodexTurn ? { codexTurn: sentCodexTurn } : {}),
+        };
+        setApiRestore({ token: ++restoredToken, texts: [queued.text] });
+      } else {
+        // 送信中に会話を閉じて失敗した場合も文章・clientId・wireText・Codex設定を保持し、
+        // 既に再オープン済みなら即座に復元する（NEW-M-1）
+        const retryEntry: QueuedInitialMessage = {
+          text: queued.text,
+          clientId: queued.clientId,
+          uncertain: true,
+          wireText: sentWireText,
+          ...(sentCodexTurn ? { codexTurn: sentCodexTurn } : {}),
+        };
+        pendingInitialMessages.set(conversation.item.key, retryEntry);
+        if (conversation.session) pendingInitialMessages.set(`session:${conversation.session}`, retryEntry);
+        if (current?.item.key === conversation.item.key || (conversation.session && current?.session === conversation.session)) {
+          flushInitialMessage();
+        }
+      }
+    });
+  }
+
+  function queueInitialMessage(
+    key: string,
+    text: string,
+    options?: { sessionName?: string; item?: SessionListItem; sendInBackground?: boolean },
+  ): void {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    const clientId = newSessionName();
+    if (options?.sendInBackground && options.item) {
+      const item = options.item;
+      if (isDemo()) {
+        const demoConv: Conversation = demoConversations.get(item.key)
+          ?? { item, session: item.sessionName, timeline: new ChatTimeline(), attached: false, demoPage: 0 };
+        demoOutput(demoConv, `demo-user-${Date.now()}`, "user", trimmed);
+        demoOutput(demoConv, `demo-reply-${Date.now()}`, "assistant", t("受け取りました。", "Received."));
+        demoConversations.set(item.key, demoConv);
+        return;
+      }
+      const client = socket();
+      const session = item.sessionName;
+      if (client && session) {
+        const v = version();
+        const fields = { id: client.makeId(), v, session, text: trimmed };
+        const expectedRoute = item.agent === "claude" && !item.peerLive && isHandoffConversationId(item.sessionId)
+          ? { expectedConversationId: item.sessionId, expectedExecutionRoute: item.api ? "api" as const : "terminal" as const } : {};
+        const bgCodexTurn: CodexTurnSnapshot | undefined = item.agent === "codex" ? {} : undefined;
+        const request = item.agent === "codex"
+          ? { ...fields, type: "codex_turn_start" as const, clientUserMessageId: clientId }
+          : item.agent === "agy"
+            ? { ...fields, type: "agy_turn_start" as const, clientUserMessageId: clientId }
+            : { ...fields, ...expectedRoute, type: "chat_send" as const, clientMessageId: clientId, background: true };
+        void client.request(request, 95_000, { accept: value => value.type === `${request.type}_result`
+          && (value.type !== "agy_turn_start_result" || value.session === session) }).then(reply => {
+          if (socket() !== client) return;
+          if ((reply.type === "chat_send_result" || reply.type === "codex_turn_start_result" || reply.type === "agy_turn_start_result")
+            && reply.status === "failed") {
+            // ホスト側の配信不明（RPC タイムアウト・uncertainCodexMessages 等）も failed で返るため、
+            // 自動再送せず uncertain 扱いで次回オープン時に利用者判断＋同一 clientId 再送へ回す（H-3）
+            const entry: QueuedInitialMessage = {
+              text: trimmed, clientId, uncertain: true, error: reply.error, wireText: trimmed,
+              ...(bgCodexTurn ? { codexTurn: bgCodexTurn } : {}),
+            };
+            pendingInitialMessages.set(key, entry);
+            pendingInitialMessages.set(`session:${session}`, entry);
+            if (current?.item.key === key || current?.session === session) flushInitialMessage();
+          }
+        }).catch(() => {
+          if (socket() !== client) return;
+          const entry: QueuedInitialMessage = {
+            text: trimmed, clientId, uncertain: true, wireText: trimmed,
+            ...(bgCodexTurn ? { codexTurn: bgCodexTurn } : {}),
+          };
+          pendingInitialMessages.set(key, entry);
+          pendingInitialMessages.set(`session:${session}`, entry);
+          if (current?.item.key === key || current?.session === session) flushInitialMessage();
+        });
+        return;
+      }
+    }
+    const entry: QueuedInitialMessage = { text: trimmed, clientId };
+    pendingInitialMessages.set(key, entry);
+    if (options?.sessionName) pendingInitialMessages.set(`session:${options.sessionName}`, entry);
+    if (current?.item.key === key || (options?.sessionName && current?.session === options.sessionName)) {
+      flushInitialMessage();
+    }
+  }
+
+  function clearPendingInitialMessages(): void {
+    pendingInitialMessages.clear();
+    pendingRetryMeta = undefined;
+  }
+
+  function clearCache(key: string): void {
+    demoConversations.delete(key);
+    demoApiStatuses.delete(key);
+    pendingInitialMessages.delete(key);
+    if (current?.item.key === key) {
+      const target = current.item;
+      const sessionName = current.session;
+      if (sessionName) pendingInitialMessages.delete(`session:${sessionName}`);
+      if (isDemo()) {
+        leave();
+        open(target);
+        return;
+      }
+      const client = socket();
+      if (sessionName && client) idle(client, sessionName);
+      disconnected();
+      if (current?.item.key === key) {
+        workflow.reset();
+        current.timeline = new ChatTimeline();
+        current.anchor = undefined;
+        current.checkpoint = undefined;
+        current.demoPage = 0;
+        setHasMore(false);
+        setError(undefined);
+        setOutcome(undefined);
+        publish(current);
+        if (client) void attach();
+      }
+    }
   }
 
   async function uploadAttachment(
@@ -613,12 +821,16 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
     return uploadChatFile(client, version(), file, isImage, signal, onProgress);
   }
 
-  async function send(text: string, forReview?: "manual", options?: { images?: ChatInlineImage[] }): Promise<boolean> {
+  async function send(
+    text: string,
+    forReview?: "manual",
+    options?: { images?: ChatInlineImage[]; clientId?: string; codexTurn?: CodexTurnSnapshot; wireText?: string },
+  ): Promise<boolean> {
     const conversation = current;
     const images = options?.images?.length ? options.images : undefined;
     if (!conversation || (!text.trim() && !images) || inFlightSend?.conversation === conversation
-      || link() !== "ready" || pendingApiConfig || routeSwitch) return false;
-    if (conversation.item.api && (!apiStatusFresh() || !latestApiStatus || latestApiStatus.state === "stopping")) return false;
+      || linkValue !== "ready" || pendingApiConfig || routeSwitch) return false;
+    if (conversation.item.api && (!apiStatusFreshValue || !latestApiStatus || latestApiStatus.state === "stopping")) return false;
     setError(undefined);
     setOutcome(undefined);
     if (isDemo()) {
@@ -643,23 +855,34 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
     inFlightSend = operation;
     setSending(true);
     const v = version();
-    const fields = { id: client.makeId(), v, session, text: review.wireText(text, forReview) };
-    const clientId = newSessionName();
+    const matchedRetry = !forReview && !options?.clientId && pendingRetryMeta
+      && pendingRetryMeta.conversationKey === conversation.item.key
+      && pendingRetryMeta.text === text.trim()
+      ? pendingRetryMeta
+      : undefined;
+    if (matchedRetry) pendingRetryMeta = undefined;
+    const wireText = options?.wireText ?? matchedRetry?.wireText ?? review.wireText(text, forReview);
+    const fields = { id: client.makeId(), v, session, text: wireText };
+    const clientId = options?.clientId ?? matchedRetry?.clientId ?? newSessionName();
+    const explicitRetry = matchedRetry?.explicitRetry === true;
     const agent = conversation.item.agent;
     const expectedRoute = agent === "claude" && !conversation.item.peerLive && isHandoffConversationId(conversation.item.sessionId)
       ? { expectedConversationId: conversation.item.sessionId, expectedExecutionRoute: conversation.item.api ? "api" as const : "terminal" as const } : {};
-    const request = agent === "codex" ? { ...fields, type: "codex_turn_start" as const, clientUserMessageId: clientId, ...settings.codexTurn() }
+    const codexTurnFields = options?.codexTurn ?? matchedRetry?.codexTurn ?? settings.codexTurn();
+    const request = agent === "codex"
+      ? { ...fields, type: "codex_turn_start" as const, clientUserMessageId: clientId, ...codexTurnFields, ...(explicitRetry ? { explicitRetry: true } : {}) }
       : agent === "agy" ? { ...fields, type: "agy_turn_start" as const, clientUserMessageId: clientId, ...(images ? { images } : {}) }
-        : { ...fields, ...expectedRoute, type: "chat_send" as const, clientMessageId: clientId };
+        : { ...fields, ...expectedRoute, type: "chat_send" as const, clientMessageId: clientId, ...(explicitRetry ? { explicitRetry: true } : {}) };
     try {
       const reply = await client.request(request, 95_000, { accept: value => value.type === `${request.type}_result`
         && (value.type !== "agy_turn_start_result" || value.session === session) });
-      if (current !== conversation) return false;
       if (reply.type !== "chat_send_result" && reply.type !== "codex_turn_start_result" && reply.type !== "agy_turn_start_result") return false;
       if (reply.status === "failed") {
-        setError(reply.error === "execution_route_changed" || reply.error === "execution_route_changing"
-          ? t("会話の実行経路が変わりました。会話を開き直してください。", "The conversation execution route changed. Please reopen the conversation.")
-          : reply.error || t("送信できませんでした。", "Could not send message."));
+        if (current === conversation) {
+          setError(reply.error === "execution_route_changed" || reply.error === "execution_route_changing"
+            ? t("会話の実行経路が変わりました。会話を開き直してください。", "The conversation execution route changed. Please reopen the conversation.")
+            : reply.error || t("送信できませんでした。", "Could not send message."));
+        }
         return false;
       }
       return true;
@@ -918,8 +1141,8 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
     }
   }
 
-  return { rows, link, hasMore, loadingMore, preview, previewFresh, approvals, question, sending, answering, deciding, error, outcome, review, settings,
+  return { rows, link, hasMore, loadingMore, preview, previewFresh, approvals, question, sending, answering, deciding, error, outcome, review, settings, workflow,
     apiStatus, apiStatusFresh, apiConfiguring, apiAction, apiPreparation, apiRestore, configureApi, runApiAction, rememberDemoApiConfig, seedDemoApiStatus,
-    switchApiRoute, switchingRoute, uploadAttachment,
+    switchApiRoute, switchingRoute, uploadAttachment, queueInitialMessage, clearPendingInitialMessages, clearCache,
     open, leave, receive, attach, disconnected, syncRuntime, older, send, decide, answer };
 }

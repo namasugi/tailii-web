@@ -15,6 +15,7 @@ import {
   newDirectApiConversation, type DirectApiInput, type DirectApiSnapshot, type DirectApiStore,
 } from "../stores/directApiStore";
 import { ApiIcon, type ApiIconName } from "./ApiIcon";
+import { CustomSelect, type CustomSelectGroup } from "./CustomSelect";
 import { Sheet } from "./Sheet";
 import "./directApiSheet.css";
 
@@ -82,7 +83,7 @@ export function DirectApiSheet(props: Props) {
   let modelEpoch = 0;
   let fileInput!: HTMLInputElement;
   let draftInput!: HTMLTextAreaElement;
-  let modelInput!: HTMLSelectElement;
+  let modelInput: HTMLButtonElement | undefined;
   let content: HTMLDivElement | undefined;
   let transcript: HTMLDivElement | undefined;
   let previewElement: HTMLElement | undefined;
@@ -174,6 +175,37 @@ export function DirectApiSheet(props: Props) {
       const turn = transcript?.lastElementChild;
       (turn?.querySelector(".direct-api-result") ?? turn)?.scrollIntoView({ block: "start" });
     });
+  });
+
+  const modelGroups = createMemo<CustomSelectGroup[]>(() => {
+    const groups: CustomSelectGroup[] = [];
+    const curModel = settings().model;
+    const provider = settings().provider;
+    const list = modelList();
+    const useDynamicClaude = provider === "claude" && !!list && !list.error;
+    const hasUnknownCur = !!curModel && !(list?.models ?? []).some(m => m.id === curModel)
+      && (useDynamicClaude || !directApiModelGroups[provider].some(g => g.models.some(([id]) => id === curModel)));
+    if (hasUnknownCur) {
+      groups.push({ label: t("現在", "Current"), options: [{ value: curModel, label: directApiModelName(curModel) }] });
+    }
+    if (useDynamicClaude) {
+      groups.push({
+        label: "Claude Messages",
+        options: (list?.models ?? []).map(m => ({
+          value: m.id,
+          label: `${m.name}${m.priceKnown ? "" : t("（料金未対応）", " (pricing unknown)")}`,
+          disabled: !m.priceKnown,
+        })),
+      });
+    } else {
+      for (const group of directApiModelGroups[provider]) {
+        groups.push({
+          label: group.name,
+          options: group.models.map(([id, label]) => ({ value: id, label })),
+        });
+      }
+    }
+    return groups;
   });
 
   function changeSource(source: DirectApiKeySource) {
@@ -441,52 +473,42 @@ export function DirectApiSheet(props: Props) {
               </Show>
               <div class="direct-api-models"
                 data-long-model={selectedModel().date || selectedModel().name.length > 24 ? "true" : undefined}>
-                <label>
+                <div class="direct-api-field">
                   <span>{t("提供元", "Provider")}</span>
-                  <span class="direct-api-picker">
-                    <ApiIcon name={settings().provider === "claude" ? "messages" : "sparkles"} size={17} />
-                    <select value={settings().provider} disabled={locked() || conversation().turns.length > 0}
-                      onChange={event => changeProvider(event.currentTarget.value as DirectApiProvider)}>
-                      <option value="claude">Claude</option><option value="openai">OpenAI</option>
-                    </select>
-                    <ApiIcon name="chevron-down" size={15} />
-                  </span>
-                </label>
-                <label>
+                  <CustomSelect
+                    value={settings().provider}
+                    disabled={locked() || conversation().turns.length > 0}
+                    locked={locked() || conversation().turns.length > 0}
+                    ariaLabel={t("提供元", "Provider")}
+                    leadingIcon={settings().provider === "claude" ? "messages" : "sparkles"}
+                    options={[
+                      { value: "claude", label: "Claude" },
+                      { value: "openai", label: "OpenAI" },
+                    ]}
+                    onChange={value => changeProvider(value as DirectApiProvider)}
+                  />
+                </div>
+                <div class="direct-api-field">
                   <span>{t("モデル", "Model")}</span>
-                  <span class="direct-api-picker direct-api-model-picker">
-                    <ApiIcon name={images() ? "photo" : "cpu"} size={17} />
-                    <select ref={modelInput} value={settings().model} disabled={locked()}
-                      onChange={event => changeModel(event.currentTarget.value)}>
-                      <option value="">{t("モデルを選択", "Select model")}</option>
-                      <Show when={settings().model && !(modelList()?.models ?? []).some(model => model.id === settings().model)
-                        && (settings().provider === "claude" && !!modelList() && !modelList()?.error
-                          || !directApiModelGroups[settings().provider].some(group => group.models.some(([id]) => id === settings().model)))}>
-                        <option value={settings().model}>{directApiModelName(settings().model)}</option>
-                      </Show>
-                      <Show when={settings().provider === "claude" && modelList() && !modelList()?.error} fallback={
-                        <For each={directApiModelGroups[settings().provider]}>{group => (
-                          <optgroup label={group.name}>
-                            <For each={group.models}>{([id, label]) => <option value={id}>{label}</option>}</For>
-                          </optgroup>
-                        )}</For>
-                      }>
-                        <optgroup label="Claude Messages">
-                          <For each={modelList()?.models}>{model => <option value={model.id} disabled={!model.priceKnown}>
-                            {model.name}{model.priceKnown ? "" : t("（料金未対応）", " (pricing unknown)")}
-                          </option>}</For>
-                        </optgroup>
-                      </Show>
-                    </select>
-                    <span class="direct-api-model-selected" aria-hidden="true">
-                      <span>
+                  <CustomSelect
+                    triggerRef={el => { modelInput = el; }}
+                    value={settings().model}
+                    disabled={locked()}
+                    locked={locked()}
+                    wrapSelected
+                    ariaLabel={t("モデル", "Model")}
+                    leadingIcon={images() ? "photo" : "cpu"}
+                    placeholder={t("モデルを選択", "Select model")}
+                    selectedContent={
+                      <span class="custom-select-value-text">
                         {selectedModel().name || t("モデルを選択", "Select model")}
                         <Show when={selectedModel().date}>{date => <>{" "}<span class="direct-api-model-date">· {date()}</span></>}</Show>
                       </span>
-                    </span>
-                    <ApiIcon name="chevron-down" size={15} />
-                  </span>
-                </label>
+                    }
+                    groups={modelGroups()}
+                    onChange={value => changeModel(value)}
+                  />
+                </div>
               </div>
               <div class="direct-api-composer">
                 <label class="direct-api-prompt">
@@ -561,39 +583,94 @@ export function DirectApiSheet(props: Props) {
                   </summary>
                   <div class="direct-api-settings-body">
                     <Show when={images()} fallback={
-                      <label class="direct-api-budget">{t("1回の概算予算", "Est. budget per request")}
-                        <select value={settings().budgetCents} disabled={locked()} onChange={event =>
-                          setSettings(value => ({ ...value, budgetCents: Number(event.currentTarget.value) }))}>
-                          <For each={budgetPresets}>{budget => <option value={budget}>{directApiCost(budget / 100)}</option>}</For>
-                        </select>
-                      </label>
+                      <div class="direct-api-budget">
+                        <span>{t("1回の概算予算", "Est. budget per request")}</span>
+                        <CustomSelect
+                          value={String(settings().budgetCents)}
+                          disabled={locked()}
+                          ariaLabel={t("1回の概算予算", "Est. budget per request")}
+                          options={budgetPresets.map(budget => ({ value: String(budget), label: directApiCost(budget / 100) }))}
+                          onChange={value => setSettings(prev => ({ ...prev, budgetCents: Number(value) }))}
+                        />
+                      </div>
                     }>
                       <div class="direct-api-grid">
-                        <label>{t("品質", "Quality")}<select value={settings().imageOptions.quality} disabled={locked()} onChange={event =>
-                          imageOptions({ quality: event.currentTarget.value as DirectApiImageOptions["quality"] })}>
-                          <For each={directImageQualities(settings().model)}>{quality => <option value={quality}>{qualityLabels[quality]}</option>}</For>
-                        </select></label>
-                        <label>{t("サイズ", "Size")}<select value={settings().imageOptions.size} disabled={locked()} onChange={event =>
-                          imageOptions({ size: event.currentTarget.value })}>
-                          <For each={directImageSizes(settings().model)}>{size => <option value={size}>{size.replace("x", " × ")}</option>}</For>
-                        </select></label>
-                        <label>{t("形式", "Format")}<select value={settings().imageOptions.format} disabled={locked()} onChange={event => {
-                          const format = event.currentTarget.value as DirectApiImageOptions["format"];
-                          imageOptions({ format, ...(format === "jpeg" ? { background: "opaque" } : {}) });
-                        }}><option value="png">PNG</option><option value="jpeg">JPEG</option><option value="webp">WebP</option></select></label>
-                        <label>{t("背景", "Background")}<select value={settings().imageOptions.background} disabled={locked()} onChange={event =>
-                          imageOptions({ background: event.currentTarget.value as DirectApiImageOptions["background"] })}>
-                          <option value="opaque">{t("不透明", "Opaque")}</option>
-                          <option value="transparent" disabled={settings().imageOptions.format === "jpeg"}>{t("透過", "Transparent")}</option></select></label>
-                        <label>{t("枚数", "Count")}<select value={settings().imageOptions.count} disabled={locked()} onChange={event =>
-                          imageOptions({ count: Number(event.currentTarget.value) })}>
-                          <For each={[1, 2, 3, 4]}>{count => <option value={count}>{t(`${count}枚`, `${count}`)}</option>}</For>
-                        </select></label>
+                        <div class="direct-api-field">
+                          <span>{t("品質", "Quality")}</span>
+                          <CustomSelect
+                            value={settings().imageOptions.quality}
+                            disabled={locked()}
+                            ariaLabel={t("品質", "Quality")}
+                            options={directImageQualities(settings().model).map(q => ({ value: q, label: qualityLabels[q] }))}
+                            onChange={value => imageOptions({ quality: value as DirectApiImageOptions["quality"] })}
+                          />
+                        </div>
+                        <div class="direct-api-field">
+                          <span>{t("サイズ", "Size")}</span>
+                          <CustomSelect
+                            value={settings().imageOptions.size}
+                            disabled={locked()}
+                            ariaLabel={t("サイズ", "Size")}
+                            options={directImageSizes(settings().model).map(size => ({ value: size, label: size.replace("x", " × ") }))}
+                            onChange={value => imageOptions({ size: value })}
+                          />
+                        </div>
+                        <div class="direct-api-field">
+                          <span>{t("形式", "Format")}</span>
+                          <CustomSelect
+                            value={settings().imageOptions.format}
+                            disabled={locked()}
+                            ariaLabel={t("形式", "Format")}
+                            options={[
+                              { value: "png", label: "PNG" },
+                              { value: "jpeg", label: "JPEG" },
+                              { value: "webp", label: "WebP" },
+                            ]}
+                            onChange={value => {
+                              const format = value as DirectApiImageOptions["format"];
+                              imageOptions({ format, ...(format === "jpeg" ? { background: "opaque" } : {}) });
+                            }}
+                          />
+                        </div>
+                        <div class="direct-api-field">
+                          <span>{t("背景", "Background")}</span>
+                          <CustomSelect
+                            value={settings().imageOptions.background}
+                            disabled={locked()}
+                            ariaLabel={t("背景", "Background")}
+                            options={[
+                              { value: "opaque", label: t("不透明", "Opaque") },
+                              { value: "transparent", label: t("透過", "Transparent"), disabled: settings().imageOptions.format === "jpeg" },
+                            ]}
+                            onChange={value => imageOptions({ background: value as DirectApiImageOptions["background"] })}
+                          />
+                        </div>
+                        <div class="direct-api-field">
+                          <span>{t("枚数", "Count")}</span>
+                          <CustomSelect
+                            value={String(settings().imageOptions.count)}
+                            disabled={locked()}
+                            ariaLabel={t("枚数", "Count")}
+                            options={[1, 2, 3, 4].map(count => ({ value: String(count), label: t(`${count}枚`, `${count}`) }))}
+                            onChange={value => imageOptions({ count: Number(value) })}
+                          />
+                        </div>
                         <Show when={settings().model.startsWith("gpt-image-2.6-")}>
-                          <label>{t("構成の検討量", "Composition effort")}<select value={settings().imageOptions.complexity ?? ""} disabled={locked()} onChange={event =>
-                            imageOptions({ complexity: (event.currentTarget.value || undefined) as DirectApiImageOptions["complexity"] })}>
-                            <option value="">{t("既定", "Default")}</option><option value="low">{qualityLabels.low}</option><option value="medium">{qualityLabels.medium}</option><option value="high">{qualityLabels.high}</option>
-                          </select></label>
+                          <div class="direct-api-field">
+                            <span>{t("構成の検討量", "Composition effort")}</span>
+                            <CustomSelect
+                              value={settings().imageOptions.complexity ?? ""}
+                              disabled={locked()}
+                              ariaLabel={t("構成の検討量", "Composition effort")}
+                              options={[
+                                { value: "", label: t("既定", "Default") },
+                                { value: "low", label: qualityLabels.low },
+                                { value: "medium", label: qualityLabels.medium },
+                                { value: "high", label: qualityLabels.high },
+                              ]}
+                              onChange={value => imageOptions({ complexity: (value || undefined) as DirectApiImageOptions["complexity"] })}
+                            />
+                          </div>
                         </Show>
                       </div>
                       <Show when={!props.demo}>
@@ -602,16 +679,24 @@ export function DirectApiSheet(props: Props) {
                     </Show>
                     <Show when={!props.demo}>
                       <div class="direct-api-key-settings">
-                        <label>
-                          {t("APIキーの取得元", "API key source")}
-                          <select value={settings().keySource.mode} disabled={locked()} onChange={event => {
-                            const mode = event.currentTarget.value as DirectApiKeySource["mode"];
-                            changeSource({ mode, ...(settings().keySource.workspaceId ? { workspaceId: settings().keySource.workspaceId } : {}) });
-                          }}>
-                            <option value="automatic">{t("自動検出", "Auto-detect")}</option><option value="file">{t("ホスト上のファイル", "Host file")}</option>
-                            <option value="environment">{t("環境変数名を指定", "Environment variable")}</option><option value="disabled">{t("取得しない", "Disabled")}</option>
-                          </select>
-                        </label>
+                        <div class="direct-api-field">
+                          <span>{t("APIキーの取得元", "API key source")}</span>
+                          <CustomSelect
+                            value={settings().keySource.mode}
+                            disabled={locked()}
+                            ariaLabel={t("APIキーの取得元", "API key source")}
+                            options={[
+                              { value: "automatic", label: t("自動検出", "Auto-detect") },
+                              { value: "file", label: t("ホスト上のファイル", "Host file") },
+                              { value: "environment", label: t("環境変数名を指定", "Environment variable") },
+                              { value: "disabled", label: t("取得しない", "Disabled") },
+                            ]}
+                            onChange={value => {
+                              const mode = value as DirectApiKeySource["mode"];
+                              changeSource({ mode, ...(settings().keySource.workspaceId ? { workspaceId: settings().keySource.workspaceId } : {}) });
+                            }}
+                          />
+                        </div>
                         <Show when={settings().keySource.mode === "file"}>
                           <label>{t("ホスト上のファイルのパス", "Host file path")}<input type="text" value={settings().keySource.path ?? ""} disabled={locked()}
                             autocomplete="off" spellcheck={false} placeholder="~/…" maxlength={4096}

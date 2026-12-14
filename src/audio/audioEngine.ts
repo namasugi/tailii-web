@@ -102,6 +102,7 @@ export function createAudioEngine(options: AudioEngineOptions = {}) {
   let manifestPromise: Promise<AudioManifest> | undefined;
 
   let context: AudioContext | undefined;
+  let resumeInFlight: { ctx: AudioContext; promise: Promise<void> } | undefined;
   let voiceAnalyser: AnalyserNode | undefined;
   const voiceSamples = new Float32Array(1024);
 
@@ -112,6 +113,7 @@ export function createAudioEngine(options: AudioEngineOptions = {}) {
   let activeVoiceGain: GainNode | undefined;
   let speaking = false;
   let voiceSeq = 0;
+  let voiceRequestSeq = 0;
   const lastVoicePlayedAt = new Map<string, number>();
   let disposed = false;
 
@@ -119,9 +121,32 @@ export function createAudioEngine(options: AudioEngineOptions = {}) {
     return `${baseUrl}audio/${relPath.replace(/^\/+/, "")}`;
   }
 
+  function resetContext(): void {
+    stopVoice();
+    resumeInFlight = undefined;
+    if (voiceAnalyser) {
+      try {
+        voiceAnalyser.disconnect();
+      } catch {
+        // Ignore disconnect errors.
+      }
+      voiceAnalyser = undefined;
+    }
+    bufferCache.clear();
+    pendingBuffers.clear();
+    if (context) {
+      const stale = context;
+      context = undefined;
+      if (stale.state !== "closed") {
+        void stale.close().catch(() => {});
+      }
+    }
+  }
+
   function ensureContext(): AudioContext | undefined {
     if (disposed) return undefined;
-    if (context) return context;
+    if (context && context.state !== "closed") return context;
+    if (context?.state === "closed") resetContext();
     const Ctor = resolveAudioContextCtor(options.AudioContext);
     if (!Ctor) return undefined;
     try {
@@ -141,12 +166,89 @@ export function createAudioEngine(options: AudioEngineOptions = {}) {
     return voiceAnalyser;
   }
 
+  async function resumeContext(ctx: AudioContext, waitMs = 250): Promise<void> {
+    if (disposed) return;
+    // Covers standard "suspended" as well as WebKit/iOS Safari's "interrupted" state after app/tab switch.
+    if ((ctx.state as string) === "running" || (ctx.state as string) === "closed") return;
+    let resuming: Promise<void>;
+    if (resumeInFlight && resumeInFlight.ctx === ctx) {
+      resuming = resumeInFlight.promise;
+    } else {
+      resuming = Promise.resolve()
+        .then(() => ctx.resume())
+        .catch(() => {})
+        .finally(() => {
+          if (resumeInFlight?.promise === resuming) resumeInFlight = undefined;
+        });
+      resumeInFlight = { ctx, promise: resuming };
+    }
+    if (waitMs <= 0) {
+      await resuming;
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      resuming,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, waitMs);
+      }),
+    ]).finally(() => {
+      if (timer !== undefined) clearTimeout(timer);
+    });
+  }
+
+  async function ensureRunningContext(waitMs = 250): Promise<AudioContext | undefined> {
+    let ctx = ensureContext();
+    if (!ctx) return undefined;
+    if ((ctx.state as string) === "running") return ctx;
+    await resumeContext(ctx, waitMs);
+    if (disposed) return undefined;
+    if ((ctx.state as string) === "closed") {
+      resetContext();
+      ctx = ensureContext();
+      if (!ctx) return undefined;
+      if ((ctx.state as string) !== "running") {
+        await resumeContext(ctx, waitMs);
+        if (disposed) return undefined;
+      }
+    }
+    return (ctx.state as string) === "running" ? ctx : undefined;
+  }
+
   async function unlock(): Promise<void> {
+    if (disposed) return;
     const ctx = ensureContext();
     if (!ctx) return;
-    if (ctx.state === "suspended") {
-      await ctx.resume().catch(() => {});
+    if ((ctx.state as string) === "running") return;
+    await resumeContext(ctx, 250);
+    // If the AudioContext remains stuck closed after resume, recreate cleanly for the next play.
+    if ((ctx.state as string) === "closed") {
+      resetContext();
     }
+  }
+
+  function onVisibilityChange(): void {
+    if (disposed || typeof document === "undefined") return;
+    if (document.hidden) {
+      stopVoice();
+    } else if (context) {
+      void unlock();
+    }
+  }
+
+  function onForeground(): void {
+    if (disposed) return;
+    if (context && (context.state as string) !== "running") {
+      void unlock();
+    }
+  }
+
+  const hasDoc = typeof document !== "undefined" && typeof document.addEventListener === "function";
+  const hasWin = typeof window !== "undefined" && typeof window.addEventListener === "function";
+  if (hasDoc) document.addEventListener("visibilitychange", onVisibilityChange);
+  if (hasWin) {
+    window.addEventListener("pageshow", onForeground);
+    window.addEventListener("focus", onForeground);
   }
 
   async function loadManifest(forceReload = false): Promise<AudioManifest> {
@@ -191,19 +293,20 @@ export function createAudioEngine(options: AudioEngineOptions = {}) {
     if (inflight) return inflight;
     if (!fetchImpl) return undefined;
 
-    const task = (async (): Promise<AudioBuffer | undefined> => {
+    let task!: Promise<AudioBuffer | undefined>;
+    task = (async (): Promise<AudioBuffer | undefined> => {
       try {
         const response = await fetchImpl(url);
         if (!response.ok) return undefined;
         const arrayBuffer = await response.arrayBuffer();
-        if (disposed || arrayBuffer.byteLength === 0) return undefined;
+        if (disposed || context !== ctx || arrayBuffer.byteLength === 0) return undefined;
         const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
-        if (!disposed) bufferCache.set(url, decoded);
-        return decoded;
+        if (!disposed && context === ctx) bufferCache.set(url, decoded);
+        return context === ctx ? decoded : undefined;
       } catch {
         return undefined;
       } finally {
-        pendingBuffers.delete(url);
+        if (pendingBuffers.get(url) === task) pendingBuffers.delete(url);
       }
     })();
 
@@ -213,6 +316,7 @@ export function createAudioEngine(options: AudioEngineOptions = {}) {
 
   function stopVoice(): void {
     ++voiceSeq;
+    ++voiceRequestSeq;
     speaking = false;
     const source = activeVoiceSource;
     const gain = activeVoiceGain;
@@ -247,14 +351,13 @@ export function createAudioEngine(options: AudioEngineOptions = {}) {
     if (!manifestLoaded) await loadManifest();
     if (disposed) return { played: false, source: "none" };
 
-    const ctx = ensureContext();
-    if (!ctx) return { played: false, source: "none" };
-    if (ctx.state === "suspended") void ctx.resume().catch(() => {});
+    const ctx = await ensureRunningContext(250);
+    if (!ctx || disposed) return { played: false, source: "none" };
 
     const relPath = manifest.sfx[id];
     if (relPath) {
       const buffer = await loadBuffer(ctx, assetUrl(relPath));
-      if (disposed) return { played: false, source: "none" };
+      if (disposed || context !== ctx || (ctx.state as string) !== "running") return { played: false, source: "none" };
       if (buffer) {
         try {
           const source = ctx.createBufferSource();
@@ -307,9 +410,9 @@ export function createAudioEngine(options: AudioEngineOptions = {}) {
       }
     }
 
-    const seqBeforeManifest = voiceSeq;
+    const requestTicket = ++voiceRequestSeq;
     if (!manifestLoaded) await loadManifest();
-    if (disposed || voiceSeq !== seqBeforeManifest) return { played: false, source: "muted", text };
+    if (disposed || voiceRequestSeq !== requestTicket) return { played: false, source: "muted", text };
 
     const relPath = manifest.voice[loc][id];
     if (!relPath) {
@@ -318,24 +421,32 @@ export function createAudioEngine(options: AudioEngineOptions = {}) {
       return { played: false, source: "missing", text };
     }
 
-    const ctx = ensureContext();
+    const ctx = await ensureRunningContext(250);
+    if (disposed || voiceRequestSeq !== requestTicket) return { played: false, source: "muted", text };
     if (!ctx) {
-      lastVoicePlayedAt.set(key, now());
-      stopVoice();
-      return { played: false, source: "missing", text };
+      // AudioContext が利用不可（未対応環境）の場合は missing、一時停止/中断中なら muted で無音終了し次回タップ時の遅延暴発を防ぐ。
+      if (!context) {
+        lastVoicePlayedAt.set(key, now());
+        stopVoice();
+        return { played: false, source: "missing", text };
+      }
+      return { played: false, source: "muted", text };
     }
-    if (ctx.state === "suspended") void ctx.resume().catch(() => {});
 
     stopVoice();
     const currentSeq = voiceSeq;
+    const currentTicket = voiceRequestSeq;
     lastVoicePlayedAt.set(key, now());
 
     const buffer = await loadBuffer(ctx, assetUrl(relPath));
-    if (disposed || currentSeq !== voiceSeq) {
-      return { played: false, source: "missing", text };
+    if (disposed || currentSeq !== voiceSeq || currentTicket !== voiceRequestSeq) {
+      return { played: false, source: "muted", text };
     }
     if (!buffer) {
       return { played: false, source: "missing", text };
+    }
+    if (context !== ctx || (ctx.state as string) !== "running") {
+      return { played: false, source: "muted", text };
     }
 
     try {
@@ -394,22 +505,12 @@ export function createAudioEngine(options: AudioEngineOptions = {}) {
   function dispose(): void {
     if (disposed) return;
     disposed = true;
-    stopVoice();
-    if (voiceAnalyser) {
-      try {
-        voiceAnalyser.disconnect();
-      } catch {
-        // Ignore disconnect errors.
-      }
-      voiceAnalyser = undefined;
+    if (hasDoc) document.removeEventListener("visibilitychange", onVisibilityChange);
+    if (hasWin) {
+      window.removeEventListener("pageshow", onForeground);
+      window.removeEventListener("focus", onForeground);
     }
-    bufferCache.clear();
-    pendingBuffers.clear();
-    if (context) {
-      const closing = context;
-      context = undefined;
-      void closing.close().catch(() => {});
-    }
+    resetContext();
   }
 
   return {

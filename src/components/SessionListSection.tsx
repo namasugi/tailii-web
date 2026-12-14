@@ -1,10 +1,12 @@
 import { For, Show } from "@solidjs/web";
-import { createEffect, createMemo, createSignal } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { VList, type VListHandle } from "virtua/solid";
 import { filterFolderName, filterTabLimit, hasActiveFilters, type SavedFilterTab } from "../domain/filterTabs";
 import { cycleTriFilter, filterSessions, type SessionFilterState, type SessionListItem, type TriFilterState } from "../domain/sessionFilters";
-import { formatLocaleTime, intlLocale, t } from "../i18n/locale";
+import { formatLocaleTime, t } from "../i18n/locale";
+import { ApiIcon } from "./ApiIcon";
 import { sessionRecoveryText } from "./sessionRecovery";
+import { Sheet } from "./Sheet";
 import "./sessionFilters.css";
 
 export interface SessionListSectionProps {
@@ -29,15 +31,22 @@ export interface SessionListSectionProps {
   onSearchBody: () => void;
   onOpen: (item: SessionListItem) => void;
   onTogglePin: (item: SessionListItem) => void;
+  onMarkRead?: (item: SessionListItem) => void;
+  onClearCache?: (item: SessionListItem) => void;
+  onKillSession?: (item: SessionListItem) => Promise<boolean>;
+  onDeleteSession?: (item: SessionListItem) => Promise<{ ok: boolean; error?: string }>;
+  onRenameSession?: (item: SessionListItem, title: string) => Promise<boolean>;
 }
 
 const stateKeys = ["live", "turn", "unread", "worktree"] as const;
-const providerKeys = ["claude", "codex", "api"] as const;
+const providerKeys = ["claude", "codex", "agy", "api"] as const;
 const filterGroups = [
   { id: "state", keys: stateKeys },
   { id: "provider", keys: providerKeys },
 ] as const;
 type FilterKey = typeof stateKeys[number] | typeof providerKeys[number];
+
+const RECENT_FOLDER_INITIAL_LIMIT = 5;
 
 function filterGroupLabel(id: "state" | "provider"): string {
   return id === "state" ? t("会話の状態", "Session Status") : t("会話の種類", "Session Type");
@@ -51,6 +60,7 @@ function filterKeyLabel(key: FilterKey): string {
     case "worktree": return t("ワークツリー", "Worktree");
     case "claude": return "Claude";
     case "codex": return "Codex";
+    case "agy": return "Antigravity";
     case "api": return t("API経由", "API");
   }
 }
@@ -86,6 +96,21 @@ export function sessionStatus(item: SessionListItem): string {
   return t("停止中", "Stopped");
 }
 
+function canRenameSession(item: SessionListItem): boolean {
+  return item.agent === "codex" || (item.agent === "claude" && !!item.sessionName && item.live);
+}
+
+function canDeleteSession(item: SessionListItem): boolean {
+  return item.agent === "claude" || item.agent === "codex";
+}
+
+interface FolderSummary {
+  path: string;
+  name: string;
+  count: number;
+  latestAt: number;
+}
+
 export function SessionListSection(props: SessionListSectionProps) {
   let list: VListHandle | undefined;
   let section!: HTMLElement;
@@ -97,14 +122,93 @@ export function SessionListSection(props: SessionListSectionProps) {
   let searchEye!: HTMLSpanElement;
   let manageSummary: HTMLElement | undefined;
   const [filtersOpen, setFiltersOpen] = createSignal(false);
+  const [folderPickerOpen, setFolderPickerOpen] = createSignal(false);
+  const [folderQuery, setFolderQuery] = createSignal("");
+  const [showAllFolders, setShowAllFolders] = createSignal(false);
   const [editingTab, setEditingTab] = createSignal("");
   const [deletingTab, setDeletingTab] = createSignal("");
   const [tabName, setTabName] = createSignal("");
   const [feedback, setFeedback] = createSignal("");
+  const [swipedKey, setSwipedKey] = createSignal<string>();
+  const [actionItemKey, setActionItemKey] = createSignal<string>();
+  const actionItem = createMemo(() => {
+    const key = actionItemKey();
+    if (!key) return undefined;
+    return props.items.find(i => i.key === key) ?? props.bodySearch.items.find(i => i.key === key);
+  });
+  const [confirmKillItem, setConfirmKillItem] = createSignal<SessionListItem>();
+  const [killingKey, setKillingKey] = createSignal<string>();
+  const [killError, setKillError] = createSignal<string>();
+  const [confirmDeleteItem, setConfirmDeleteItem] = createSignal<SessionListItem>();
+  const [deletingKey, setDeletingKey] = createSignal<string>();
+  const [deleteError, setDeleteError] = createSignal<string>();
+  const [renameItem, setRenameItem] = createSignal<SessionListItem>();
+  const [renameValue, setRenameValue] = createSignal("");
+  const [renaming, setRenaming] = createSignal(false);
+  const [renameError, setRenameError] = createSignal<string>();
   const folder = () => props.filters.cwdScope ?? "";
   const query = () => props.filters.query;
-  const folders = createMemo(() => [...new Set(props.items.map((item) => item.cwd).filter(Boolean))]
-    .sort((left, right) => left.localeCompare(right, intlLocale())));
+
+  createEffect(() => props.filters, () => { setSwipedKey(undefined); });
+  createEffect(swipedKey, (activeKey) => {
+    if (!activeKey) return;
+    const onOutsidePointer = (event: PointerEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest('.session-row-wrap[data-swiped="true"]')) return;
+      setSwipedKey(undefined);
+    };
+    document.addEventListener("pointerdown", onOutsidePointer, true);
+    return () => document.removeEventListener("pointerdown", onOutsidePointer, true);
+  });
+
+  // 最近のセッション順で作業フォルダを集計（iPhone クライアントの WorkingDirPickerView に合わせる）
+  const folderSummaries = createMemo<FolderSummary[]>(() => {
+    const map = new Map<string, FolderSummary>();
+    for (const item of props.items) {
+      if (!item.cwd) continue;
+      const prev = map.get(item.cwd);
+      const updatedAt = item.updatedAt ?? 0;
+      if (prev) {
+        prev.count += 1;
+        if (updatedAt > prev.latestAt) prev.latestAt = updatedAt;
+      } else {
+        map.set(item.cwd, {
+          path: item.cwd,
+          name: filterFolderName(item.cwd),
+          count: 1,
+          latestAt: updatedAt,
+        });
+      }
+    }
+    return [...map.values()].sort((a, b) => b.latestAt - a.latestAt || b.count - a.count || a.name.localeCompare(b.name));
+  });
+
+  const filteredFolders = createMemo(() => {
+    const needle = folderQuery().trim().toLowerCase();
+    const all = folderSummaries().filter(entry => entry.path !== folder());
+    if (!needle) return all;
+    return all.filter(entry => entry.name.toLowerCase().includes(needle) || entry.path.toLowerCase().includes(needle));
+  });
+
+  const visibleFolders = createMemo(() => {
+    const entries = filteredFolders();
+    if (folderQuery().trim() || showAllFolders()) return entries;
+    return entries.slice(0, RECENT_FOLDER_INITIAL_LIMIT);
+  });
+
+  const hiddenFolderCount = createMemo(() => {
+    if (folderQuery().trim() || showAllFolders()) return 0;
+    return Math.max(0, filteredFolders().length - RECENT_FOLDER_INITIAL_LIMIT);
+  });
+
+  const selectedFolderSummary = createMemo(() => folderSummaries().find(entry => entry.path === folder()));
+  const selectedFolderMatchesQuery = createMemo(() => {
+    const cur = folder();
+    const needle = folderQuery().trim().toLowerCase();
+    if (!cur || !needle) return false;
+    return filterFolderName(cur).toLowerCase().includes(needle) || cur.toLowerCase().includes(needle);
+  });
+
   const hasConditions = () => hasActiveFilters(props.filters);
   const selectedTabIndex = () => {
     if (!hasConditions()) return 0;
@@ -166,6 +270,12 @@ export function SessionListSection(props: SessionListSectionProps) {
     setFeedback("");
     resetScroll();
     props.onFilters({ ...props.filters, cwdScope: path || null });
+    setFolderPickerOpen(false);
+  };
+  const openFolderPicker = () => {
+    setFolderQuery("");
+    setShowAllFolders(false);
+    setFolderPickerOpen(true);
   };
   const closeFilters = () => {
     setFiltersOpen(false);
@@ -272,11 +382,99 @@ export function SessionListSection(props: SessionListSectionProps) {
     if (props.canSearchBody && query().trim() && !props.bodySearch.loading) props.onSearchBody();
   };
 
+  function triggerClearCache(item: SessionListItem): void {
+    setSwipedKey(undefined);
+    setActionItemKey(undefined);
+    props.onClearCache?.(item);
+    setFeedback(t(`${item.title}のキャッシュを削除しました`, `Cleared cache for ${item.title}`));
+  }
+
+  function requestKillSession(item: SessionListItem): void {
+    setSwipedKey(undefined);
+    setActionItemKey(undefined);
+    setKillError(undefined);
+    setConfirmKillItem(item);
+  }
+
+  async function executeKillSession(): Promise<void> {
+    const target = confirmKillItem();
+    if (!target || killingKey()) return;
+    setKillingKey(target.key);
+    setKillError(undefined);
+    try {
+      const ok = await props.onKillSession?.(target);
+      if (ok) {
+        setFeedback(t(`${target.title}のセッションを終了しました`, `Ended session for ${target.title}`));
+        setConfirmKillItem(undefined);
+      } else {
+        setKillError(t("セッションを終了できませんでした。", "Could not end session."));
+      }
+    } finally {
+      setKillingKey(undefined);
+    }
+  }
+
+  function requestDeleteSession(item: SessionListItem): void {
+    setSwipedKey(undefined);
+    setActionItemKey(undefined);
+    setDeleteError(undefined);
+    setConfirmDeleteItem(item);
+  }
+
+  async function executeDeleteSession(): Promise<void> {
+    const target = confirmDeleteItem();
+    if (!target || deletingKey()) return;
+    setDeletingKey(target.key);
+    setDeleteError(undefined);
+    try {
+      const result = await props.onDeleteSession?.(target);
+      if (result?.ok) {
+        setFeedback(t(`${target.title}を削除しました`, `Deleted ${target.title}`));
+        setConfirmDeleteItem(undefined);
+      } else {
+        setDeleteError(result?.error || t("会話を削除できませんでした。", "Could not delete conversation."));
+      }
+    } finally {
+      setDeletingKey(undefined);
+    }
+  }
+
+  function openRenameDialog(item: SessionListItem): void {
+    setSwipedKey(undefined);
+    setActionItemKey(undefined);
+    setRenameError(undefined);
+    setRenameValue(item.title);
+    setRenameItem(item);
+  }
+
+  async function executeRename(): Promise<void> {
+    const target = renameItem();
+    const nextTitle = renameValue().trim();
+    if (!target || !nextTitle || renaming()) return;
+    setRenaming(true);
+    setRenameError(undefined);
+    try {
+      const ok = await props.onRenameSession?.(target, nextTitle);
+      if (ok) {
+        setFeedback(t("タイトルを変更しました", "Renamed session"));
+        setRenameItem(undefined);
+      } else {
+        setRenameError(t("タイトルを変更できませんでした。", "Could not rename session."));
+      }
+    } finally {
+      setRenaming(false);
+    }
+  }
+
   return (
     <section class="session-list" ref={section} aria-labelledby="sessions-heading"
       data-filters-open={filtersOpen() ? "true" : undefined} data-filter-renaming={editingTab() ? "true" : undefined}
       onKeyDown={(event) => {
         if (event.key !== "Escape" || event.isComposing) return;
+        if (swipedKey()) {
+          setSwipedKey(undefined);
+          return;
+        }
         if (!filtersOpen()) {
           if (!props.searchActive) return;
           event.preventDefault();
@@ -373,17 +571,31 @@ export function SessionListSection(props: SessionListSectionProps) {
                 </div>
               </div>
             )}</For>
-            <fieldset class="filter-group">
-              <legend aria-label={t("作業フォルダ", "Working folder")} title={t("作業フォルダ", "Working folder")}><span class="session-search-icon filter-folder-icon" aria-hidden="true" /></legend>
-              <div class="filter-folders">
-                <For each={["", ...folders()]}>{path => (
-                  <button type="button" class="filter-folder" aria-pressed={folder() === path ? "true" : "false"}
-                    title={path || t("すべてのフォルダ", "All folders")} aria-label={path || t("すべてのフォルダ", "All folders")} onClick={() => setFolder(path)}>
-                    {path ? filterFolderName(path) : t("すべて", "All")}
-                  </button>
-                )}</For>
+            <div class="filter-group" role="group" aria-label={t("プロジェクト / 作業フォルダ", "Project / Working folder")}>
+              <div class="filter-group-heading">
+                <h3>{t("プロジェクト", "Project")}</h3>
+                <Show when={folderSummaries().length > 0}>
+                  <small class="muted mono">{folderSummaries().length}</small>
+                </Show>
               </div>
-            </fieldset>
+              <div class="filter-folder-picker-row">
+                <button type="button" class="filter-folder-selector" data-selected={folder() ? "true" : undefined}
+                  onClick={openFolderPicker}>
+                  <span class="session-search-icon filter-folder-icon" aria-hidden="true" />
+                  <span class="filter-folder-selector-copy">
+                    <strong>{folder() ? filterFolderName(folder()) : t("すべてのプロジェクト", "All projects")}</strong>
+                    <Show when={folder()}><small class="mono">{folder()}</small></Show>
+                  </span>
+                  <ApiIcon name="chevron-right" size={14} class="filter-folder-chevron" />
+                </button>
+                <Show when={folder()}>
+                  <button type="button" class="filter-folder-clear" aria-label={t("プロジェクトの絞り込みを解除", "Clear project filter")}
+                    title={t("解除", "Clear")} onClick={() => setFolder("")}>
+                    <span class="session-search-icon search-cross" aria-hidden="true" />
+                  </button>
+                </Show>
+              </div>
+            </div>
             <details class="filter-tab-management">
               <summary ref={manageSummary}>{t("保存済みの条件", "Saved Filters")} <small>{props.filterTabs.length} / {filterTabLimit}</small></summary>
               <Show when={props.filterTabs.length} fallback={<p class="filter-help">{t("保存済みの条件がありません", "No saved filters")}</p>}>
@@ -445,22 +657,286 @@ export function SessionListSection(props: SessionListSectionProps) {
             </details>
           </Show>
         </div>
-          <Show when={listRows().length} fallback={<p class="empty-state">{query().trim() ? t("タイトルに一致する会話はありません", "No sessions match this title") : t("表示する会話はありません", "No sessions to display")}</p>}>
-            <div class="session-results-fill" data-variable-rows={listRows().includes("body") ? "true" : undefined}>
-              <VList class="session-results-list" data={listRows()} itemSize={56} ref={list}
-                style={{ height: "var(--session-list-render-height, 100%)" }}>
-                {(row) => row === "body" ? (
-                  <div class="search-result-heading" role="status">
-                    <strong>{t("本文に一致", "Message Matches")}</strong>
-                    <Show when={props.bodySearch.loading}><p>{t("本文を検索しています…", "Searching messages…")}</p></Show>
-                    <Show when={props.bodySearch.message}><p>{props.bodySearch.message}</p></Show>
-                    <Show when={!props.bodySearch.loading && !props.bodySearch.message && !bodyRows().length}><p>{t("本文に一致する会話はありません", "No matching messages found")}</p></Show>
-                  </div>
-                ) : <SessionRow item={row} onOpen={props.onOpen} onTogglePin={props.onTogglePin} />}
-              </VList>
+        <Show when={listRows().length} fallback={<p class="empty-state">{query().trim() ? t("タイトルに一致する会話はありません", "No sessions match this title") : t("表示する会話はありません", "No sessions to display")}</p>}>
+          <div class="session-results-fill" data-variable-rows={listRows().includes("body") ? "true" : undefined}>
+            <VList class="session-results-list" data={listRows()} itemSize={56} ref={list}
+              onScroll={() => { if (swipedKey()) setSwipedKey(undefined); }}
+              style={{ height: "var(--session-list-render-height, 100%)" }}>
+              {(row) => row === "body" ? (
+                <div class="search-result-heading" role="status">
+                  <strong>{t("本文に一致", "Message Matches")}</strong>
+                  <Show when={props.bodySearch.loading}><p>{t("本文を検索しています…", "Searching messages…")}</p></Show>
+                  <Show when={props.bodySearch.message}><p>{props.bodySearch.message}</p></Show>
+                  <Show when={!props.bodySearch.loading && !props.bodySearch.message && !bodyRows().length}><p>{t("本文に一致する会話はありません", "No matching messages found")}</p></Show>
+                </div>
+              ) : (
+                <SessionRow
+                  item={row}
+                  swiped={swipedKey() === row.key}
+                  onSwipeOpen={() => setSwipedKey(row.key)}
+                  onSwipeClose={() => { if (swipedKey() === row.key) setSwipedKey(undefined); }}
+                  onOpen={(item) => {
+                    if (swipedKey()) {
+                      setSwipedKey(undefined);
+                      return;
+                    }
+                    props.onOpen(item);
+                  }}
+                  onTogglePin={props.onTogglePin}
+                  onLongPress={(item) => {
+                    setSwipedKey(undefined);
+                    setActionItemKey(item.key);
+                  }}
+                  onClearCache={props.onClearCache ? triggerClearCache : undefined}
+                  onKillSession={props.onKillSession ? requestKillSession : undefined}
+                  onDeleteSession={props.onDeleteSession && canDeleteSession(row) ? requestDeleteSession : undefined}
+                />
+              )}
+            </VList>
+          </div>
+        </Show>
+      </div>
+
+      {/* プロジェクト / 作業フォルダ選択シート（iPhone の WorkingDirPickerView 参考） */}
+      <Show when={folderPickerOpen()}>
+        <Sheet
+          class="folder-filter-sheet"
+          title={t("プロジェクトを選択", "Select Project")}
+          swipeToDismiss
+          swipeDownToDismiss="header"
+          onClose={() => setFolderPickerOpen(false)}
+        >
+          <div class="folder-picker-body">
+            <Show when={folderSummaries().length > 5}>
+              <input
+                type="search"
+                class="folder-picker-search"
+                placeholder={t("フォルダ名やパスで絞り込み", "Filter folders by name or path")}
+                aria-label={t("フォルダ名やパスで絞り込み", "Filter folders by name or path")}
+                value={folderQuery()}
+                onInput={event => setFolderQuery(event.currentTarget.value)}
+              />
+            </Show>
+
+            <div class="folder-picker-section">
+              <button
+                type="button"
+                class="folder-picker-row"
+                data-selected={!folder() ? "true" : undefined}
+                onClick={() => setFolder("")}
+              >
+                <ApiIcon name="folder" size={16} />
+                <span class="folder-picker-copy">
+                  <strong>{t("すべてのプロジェクト（指定なし）", "All projects")}</strong>
+                </span>
+                <span class="folder-picker-count mono">{props.items.length}</span>
+                <Show when={!folder()}><ApiIcon name="check" size={15} class="folder-picker-check" /></Show>
+              </button>
             </div>
-          </Show>
-        </div>
+
+            <Show when={folder()}>
+              <div class="folder-picker-section">
+                <h4 class="folder-picker-heading">{t("現在のプロジェクト", "Current Project")}</h4>
+                <button
+                  type="button"
+                  class="folder-picker-row"
+                  data-selected="true"
+                  onClick={() => setFolder(folder())}
+                >
+                  <ApiIcon name="folder" size={16} />
+                  <span class="folder-picker-copy">
+                    <strong>{filterFolderName(folder())}</strong>
+                    <small class="mono">{folder()}</small>
+                  </span>
+                  <Show when={selectedFolderSummary()}>{s => <span class="folder-picker-count mono">{s().count}</span>}</Show>
+                  <ApiIcon name="check" size={15} class="folder-picker-check" />
+                </button>
+              </div>
+            </Show>
+
+            <Show when={visibleFolders().length > 0} fallback={
+              <Show when={folderQuery().trim() && !selectedFolderMatchesQuery()} fallback={
+                <Show when={folderSummaries().length === 0}>
+                  <p class="empty-state">{t("最近のプロジェクトはまだありません", "No recent projects yet")}</p>
+                </Show>
+              }>
+                <p class="empty-state">{t("一致するフォルダはありません", "No matching folders")}</p>
+              </Show>
+            }>
+              <div class="folder-picker-section">
+                <h4 class="folder-picker-heading">{t("最近のプロジェクト", "Recent Projects")}</h4>
+                <ul class="folder-picker-list">
+                  <For each={visibleFolders()}>{entry => (
+                    <li>
+                      <button type="button" class="folder-picker-row" onClick={() => setFolder(entry.path)}>
+                        <ApiIcon name="folder" size={16} />
+                        <span class="folder-picker-copy">
+                          <strong>{entry.name}</strong>
+                          <small class="mono">{entry.path}</small>
+                        </span>
+                        <span class="folder-picker-count mono">{entry.count}</span>
+                      </button>
+                    </li>
+                  )}</For>
+                </ul>
+                <Show when={hiddenFolderCount() > 0}>
+                  <button type="button" class="folder-picker-more" onClick={() => setShowAllFolders(true)}>
+                    {t(`ほか ${hiddenFolderCount()} 件を表示`, `Show ${hiddenFolderCount()} more`)}
+                  </button>
+                </Show>
+              </div>
+            </Show>
+          </div>
+        </Sheet>
+      </Show>
+
+      {/* 長押し / 右クリック時の会話アクションメニュー（iPhone の contextMenu 参考） */}
+      <Show when={actionItem()}>{item => (
+        <Sheet
+          class="session-action-sheet"
+          title={item().title}
+          swipeToDismiss
+          swipeDownToDismiss="when-body-fits"
+          onClose={() => setActionItemKey(undefined)}
+        >
+          <div class="session-action-meta">
+            <SessionAgentMark agent={item().agent} />
+            <span>{agentLabel(item().agent)}</span>
+            <span class="muted">· {sessionRecoveryText(sessionStatus(item()), item().recovery)}</span>
+          </div>
+          <Show when={item().cwd}><p class="mono muted session-action-cwd">{item().cwd}</p></Show>
+          <div class="session-action-list" role="menu">
+            <Show when={item().unread && props.onMarkRead}>
+              <button type="button" role="menuitem" class="session-action-item" data-sheet-swipe-target="" onClick={() => {
+                props.onMarkRead?.(item());
+                setActionItemKey(undefined);
+              }}>
+                <ApiIcon name="circle-check" size={17} />
+                <span>{t("既読にする", "Mark as Read")}</span>
+              </button>
+            </Show>
+            <button type="button" role="menuitem" class="session-action-item" data-sheet-swipe-target="" onClick={() => {
+              props.onTogglePin(item());
+              setActionItemKey(undefined);
+            }}>
+              <span class="row-pin-mark" aria-hidden="true" />
+              <span>{item().pinned ? t("ピン留めを解除", "Unpin") : t("ピン留め", "Pin")}</span>
+            </button>
+            <Show when={props.onRenameSession && canRenameSession(item())}>
+              <button type="button" role="menuitem" class="session-action-item" data-sheet-swipe-target="" onClick={() => openRenameDialog(item())}>
+                <span class="session-search-icon filter-rename-icon" aria-hidden="true" />
+                <span>{t("タイトルを編集", "Rename Session")}</span>
+              </button>
+            </Show>
+            <Show when={props.onClearCache}>
+              <button type="button" role="menuitem" class="session-action-item" data-sheet-swipe-target="" onClick={() => triggerClearCache(item())}>
+                <ApiIcon name="refresh" size={17} />
+                <span>{t("キャッシュ消去", "Clear Cache")}</span>
+              </button>
+            </Show>
+            <Show when={props.onKillSession && item().live && item().sessionName}>
+              <button type="button" role="menuitem" class="session-action-item session-action-warn" data-sheet-swipe-target="" onClick={() => requestKillSession(item())}>
+                <ApiIcon name="player-stop" size={17} />
+                <span>{t("セッションを終了", "End Session")}</span>
+              </button>
+            </Show>
+            <Show when={props.onDeleteSession && canDeleteSession(item())}>
+              <button type="button" role="menuitem" class="session-action-item session-action-danger" data-sheet-swipe-target="" onClick={() => requestDeleteSession(item())}>
+                <span class="session-search-icon filter-delete-icon" aria-hidden="true" />
+                <span>{t("会話を削除", "Delete Conversation")}</span>
+              </button>
+            </Show>
+          </div>
+        </Sheet>
+      )}</Show>
+
+      {/* セッション終了の確認ダイアログ */}
+      <Show when={confirmKillItem()} keyed>{item => (
+        <Sheet
+          class="session-action-sheet"
+          title={t("セッションを終了しますか？", "End Live Session?")}
+          preventClose={Boolean(killingKey())}
+          swipeToDismiss
+          swipeDownToDismiss="when-body-fits"
+          onClose={() => { setKillError(undefined); setConfirmKillItem(undefined); }}
+        >
+          <p class="session-confirm-copy">
+            <strong>{item.title}</strong>
+            <span>{t("実行中のセッションを終了します。会話履歴はホストに残ります。", "This stops the running session. The conversation history stays on the host.")}</span>
+          </p>
+          <Show when={killError()}>{err => <p class="error-message" role="alert" style={{ "margin-bottom": "12px" }}>{err()}</p>}</Show>
+          <div class="session-confirm-buttons">
+            <button type="button" class="action-button" disabled={!!killingKey()} onClick={() => setConfirmKillItem(undefined)}>
+              {t("キャンセル", "Cancel")}
+            </button>
+            <button type="button" class="action-button session-confirm-delete" disabled={!!killingKey()} onClick={() => void executeKillSession()}>
+              {killingKey() ? t("終了中…", "Ending…") : t("終了する", "End")}
+            </button>
+          </div>
+        </Sheet>
+      )}</Show>
+
+      {/* 会話削除の確認ダイアログ */}
+      <Show when={confirmDeleteItem()} keyed>{item => (
+        <Sheet
+          class="session-action-sheet"
+          title={t("会話を削除しますか？", "Delete Conversation?")}
+          preventClose={Boolean(deletingKey())}
+          swipeToDismiss
+          swipeDownToDismiss="when-body-fits"
+          onClose={() => { setDeleteError(undefined); setConfirmDeleteItem(undefined); }}
+        >
+          <p class="session-confirm-copy">
+            <strong>{item.title}</strong>
+            <span>{t("ホスト上の会話履歴と実行中のセッションを削除します。この操作は取り消せません。", "This deletes the conversation history and any running session on the host. This cannot be undone.")}</span>
+          </p>
+          <Show when={deleteError()}>{err => <p class="error-message" role="alert" style={{ "margin-bottom": "12px" }}>{err()}</p>}</Show>
+          <div class="session-confirm-buttons">
+            <button type="button" class="action-button" disabled={!!deletingKey()} onClick={() => setConfirmDeleteItem(undefined)}>
+              {t("キャンセル", "Cancel")}
+            </button>
+            <button type="button" class="action-button session-confirm-delete" disabled={!!deletingKey()} onClick={() => void executeDeleteSession()}>
+              {deletingKey() ? t("削除中…", "Deleting…") : t("削除する", "Delete")}
+            </button>
+          </div>
+        </Sheet>
+      )}</Show>
+
+      {/* タイトル編集ダイアログ */}
+      <Show when={renameItem()} keyed>{item => (
+        <Sheet
+          class="session-action-sheet"
+          title={t("タイトルを編集", "Rename Session")}
+          preventClose={renaming()}
+          swipeToDismiss
+          swipeDownToDismiss="header"
+          onClose={() => { setRenameError(undefined); setRenameItem(undefined); }}
+        >
+          <form class="session-rename-form" onSubmit={(event) => { event.preventDefault(); void executeRename(); }}>
+            <input
+              type="text"
+              value={renameValue()}
+              disabled={renaming()}
+              aria-label={t("新しいタイトル", "New title")}
+              onInput={event => { setRenameValue(event.currentTarget.value); setRenameError(undefined); }}
+            />
+            <Show when={renameError()}>{err => <p class="error-message" role="alert">{err()}</p>}</Show>
+            <p class="muted" style={{ "font-size": "12px" }}>
+              {item.agent === "codex"
+                ? t("Codex の正式な会話名にも反映されます。", "Also updates the Codex thread title on host.")
+                : t("Claude のセッション名に反映されます。", "Also updates the Claude session title on host.")}
+            </p>
+            <div class="session-confirm-buttons">
+              <button type="button" class="action-button" disabled={renaming()} onClick={() => setRenameItem(undefined)}>
+                {t("キャンセル", "Cancel")}
+              </button>
+              <button type="submit" class="action-button action-primary" disabled={renaming() || !renameValue().trim()}>
+                {renaming() ? t("保存中…", "Saving…") : t("保存", "Save")}
+              </button>
+            </div>
+          </form>
+        </Sheet>
+      )}</Show>
     </section>
   );
 }
@@ -475,9 +951,17 @@ export function sessionSpine(item: SessionListItem) {
 
 function SessionRow(props: {
   item: SessionListItem;
+  swiped: boolean;
+  onSwipeOpen: () => void;
+  onSwipeClose: () => void;
   onOpen: (item: SessionListItem) => void;
   onTogglePin: (item: SessionListItem) => void;
+  onLongPress: (item: SessionListItem) => void;
+  onClearCache?: (item: SessionListItem) => void;
+  onKillSession?: (item: SessionListItem) => void;
+  onDeleteSession?: (item: SessionListItem) => void;
 }) {
+  const [dragOffset, setDragOffset] = createSignal<number>();
   const status = () => sessionRecoveryText(sessionStatus(props.item), props.item.recovery);
   const snippet = () => props.item.snippet || props.item.lastMessage;
   const timestamp = () => {
@@ -485,36 +969,207 @@ function SessionRow(props: {
     const date = new Date(props.item.updatedAt * 1000);
     if (Number.isFinite(date.getTime())) return date;
   };
+  const showKill = () => !!props.onKillSession && props.item.live && !!props.item.sessionName;
+  const showDelete = () => !!props.onDeleteSession;
+  const showCache = () => !!props.onClearCache;
+  const actionCount = () => Number(showCache()) + Number(showKill()) + Number(showDelete());
+  const maxReveal = () => actionCount() * 68;
+
+  let longPressTimer: ReturnType<typeof setTimeout> | undefined;
+  let pointerState: {
+    id: number;
+    startX: number;
+    startY: number;
+    baseOffset: number;
+    axis?: "x" | "y";
+    longPressed: boolean;
+    swiped: boolean;
+  } | undefined;
+  let suppressClick = false;
+  let suppressTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastLongPressAt = 0;
+
+  const markSuppressClick = () => {
+    suppressClick = true;
+    if (suppressTimer !== undefined) clearTimeout(suppressTimer);
+    suppressTimer = setTimeout(() => { suppressClick = false; suppressTimer = undefined; }, 450);
+  };
+
+  const clearLongPress = () => {
+    if (longPressTimer !== undefined) {
+      clearTimeout(longPressTimer);
+      longPressTimer = undefined;
+    }
+  };
+  onCleanup(() => {
+    clearLongPress();
+    if (suppressTimer !== undefined) clearTimeout(suppressTimer);
+  });
+
+  const currentOffset = () => {
+    const live = dragOffset();
+    if (live !== undefined) return live;
+    return props.swiped ? -maxReveal() : 0;
+  };
+
+  function onPointerDown(event: PointerEvent): void {
+    if (!event.isPrimary || event.button !== 0) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest(".row-pin, .session-swipe-actions")) return;
+    suppressClick = false;
+    pointerState = {
+      id: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      baseOffset: props.swiped ? -maxReveal() : 0,
+      longPressed: false,
+      swiped: false,
+    };
+    clearLongPress();
+    if (event.pointerType !== "mouse") {
+      longPressTimer = setTimeout(() => {
+        if (pointerState && !pointerState.axis) {
+          pointerState = undefined;
+          lastLongPressAt = Date.now();
+          markSuppressClick();
+          props.onLongPress(props.item);
+        }
+      }, 460);
+    }
+  }
+
+  function onPointerMove(event: PointerEvent): void {
+    if (!pointerState || pointerState.id !== event.pointerId) return;
+    const dx = event.clientX - pointerState.startX;
+    const dy = event.clientY - pointerState.startY;
+    if (!pointerState.axis) {
+      if (Math.hypot(dx, dy) < 9) return;
+      clearLongPress();
+      const canSwipe = actionCount() > 0 && (props.swiped || pointerState.startX >= 24);
+      if (canSwipe && Math.abs(dx) > Math.abs(dy) * 1.25 && (dx < 0 || props.swiped)) {
+        pointerState.axis = "x";
+        pointerState.swiped = true;
+        markSuppressClick();
+        try { (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId); } catch {}
+      } else {
+        pointerState.axis = "y";
+        return;
+      }
+    }
+    if (pointerState.axis === "x") {
+      const next = Math.max(-maxReveal() - 16, Math.min(0, pointerState.baseOffset + dx));
+      setDragOffset(next);
+    }
+  }
+
+  function finishPointer(event: PointerEvent, cancelled: boolean): void {
+    clearLongPress();
+    if (!pointerState || pointerState.id !== event.pointerId) return;
+    const state = pointerState;
+    pointerState = undefined;
+    const offset = dragOffset();
+    setDragOffset(undefined);
+    if (cancelled || state.axis !== "x" || offset === undefined) return;
+    if (offset <= -Math.min(54, maxReveal() * 0.42)) {
+      props.onSwipeOpen();
+    } else {
+      props.onSwipeClose();
+    }
+  }
+
   return (
-    <div class="session-row" data-state={sessionSpine(props.item)}>
-      <button class="session-open" aria-description={status()} onClick={() => props.onOpen(props.item)}>
-        <SessionAgentMark agent={props.item.agent} />
-        <span class="session-copy">
-          <span class="session-title">
-            <Show when={props.item.unread}><span class="unread-dot" role="img" aria-label={t("未読", "Unread")} /></Show>
-            {props.item.title}
-            <Show when={props.item.api}><small class="mono">API</small></Show>
-          </span>
-          <Show when={props.item.recovery || snippet()}>
-            <span class="session-snippet" title={props.item.recovery ? snippet() : undefined}>
-              <Show when={props.item.recovery}>
-                <span class="session-recovery" aria-hidden="true">{status()}{snippet() && " · "}</span>
-              </Show>
-              {snippet()}
-            </span>
+    <div
+      class="session-row-wrap"
+      data-swiped={props.swiped ? "true" : undefined}
+      data-dragging={dragOffset() !== undefined ? "true" : undefined}
+      onContextMenu={(event) => {
+        const target = event.target as HTMLElement | null;
+        if (target?.closest(".row-pin, .session-swipe-actions")) return;
+        event.preventDefault();
+        if (Date.now() - lastLongPressAt < 600) return;
+        props.onLongPress(props.item);
+      }}
+    >
+      <Show when={actionCount() > 0}>
+        <div class="session-swipe-actions" aria-hidden={!props.swiped && dragOffset() === undefined ? "true" : undefined}>
+          <Show when={showCache()}>
+            <button type="button" class="session-swipe-btn session-swipe-cache" tabindex={props.swiped ? 0 : -1}
+              onClick={() => props.onClearCache?.(props.item)}>
+              <ApiIcon name="refresh" size={15} />
+              <span>{t("キャッシュ", "Cache")}</span>
+            </button>
           </Show>
-        </span>
-        <Show when={timestamp()}>
-          {(date) => <time class="mono" datetime={date().toISOString()}>{formatLocaleTime(date(), { hour: "2-digit", minute: "2-digit", hour12: false })}</time>}
-        </Show>
-      </button>
-      <button class="icon-button row-pin" aria-pressed={props.item.pinned ? "true" : "false"}
-        aria-label={props.item.pinned
-          ? t(`${props.item.title}のピン留めを解除`, `Unpin ${props.item.title}`)
-          : t(`${props.item.title}をピン留め`, `Pin ${props.item.title}`)}
-        onClick={() => props.onTogglePin(props.item)}>
-        <span class="row-pin-mark" aria-hidden="true" />
-      </button>
+          <Show when={showKill()}>
+            <button type="button" class="session-swipe-btn session-swipe-kill" tabindex={props.swiped ? 0 : -1}
+              onClick={() => props.onKillSession?.(props.item)}>
+              <ApiIcon name="player-stop" size={15} />
+              <span>{t("終了", "End")}</span>
+            </button>
+          </Show>
+          <Show when={showDelete()}>
+            <button type="button" class="session-swipe-btn session-swipe-delete" tabindex={props.swiped ? 0 : -1}
+              onClick={() => props.onDeleteSession?.(props.item)}>
+              <span class="session-search-icon filter-delete-icon" aria-hidden="true" />
+              <span>{t("削除", "Delete")}</span>
+            </button>
+          </Show>
+        </div>
+      </Show>
+      <div
+        class="session-row"
+        data-state={sessionSpine(props.item)}
+        style={currentOffset() !== 0 ? { transform: `translate3d(${currentOffset()}px, 0, 0)` } : undefined}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={e => finishPointer(e, false)}
+        onPointerCancel={e => finishPointer(e, true)}
+        onLostPointerCapture={e => {
+          if (e.target !== e.currentTarget) return;
+          finishPointer(e, true);
+        }}
+      >
+        <button class="session-open" aria-description={status()} onClick={(event) => {
+          if (suppressClick && event.detail !== 0) {
+            suppressClick = false;
+            return;
+          }
+          suppressClick = false;
+          props.onOpen(props.item);
+        }}>
+          <SessionAgentMark agent={props.item.agent} />
+          <span class="session-copy">
+            <span class="session-title">
+              <Show when={props.item.unread}><span class="unread-dot" role="img" aria-label={t("未読", "Unread")} /></Show>
+              <span class="session-title-text">{props.item.title}</span>
+              <Show when={props.item.api}><small class="session-api-tag mono">API</small></Show>
+              <Show when={props.item.running > 0}>
+                <span class="session-agents-pill mono" title={t(`${props.item.running}体のエージェントが稼働中`, `${props.item.running} agents running`)}>
+                  <i class="session-agents-dot" aria-hidden="true" />
+                  {t(`エージェント ${props.item.running}`, `${props.item.running} agents`)}
+                </span>
+              </Show>
+            </span>
+            <Show when={props.item.recovery || snippet()}>
+              <span class="session-snippet" title={props.item.recovery ? snippet() : undefined}>
+                <Show when={props.item.recovery}>
+                  <span class="session-recovery" aria-hidden="true">{status()}{snippet() && " · "}</span>
+                </Show>
+                {snippet()}
+              </span>
+            </Show>
+          </span>
+          <Show when={timestamp()}>
+            {(date) => <time class="mono" datetime={date().toISOString()}>{formatLocaleTime(date(), { hour: "2-digit", minute: "2-digit", hour12: false })}</time>}
+          </Show>
+        </button>
+        <button class="icon-button row-pin" aria-pressed={props.item.pinned ? "true" : "false"}
+          aria-label={props.item.pinned
+            ? t(`${props.item.title}のピン留めを解除`, `Unpin ${props.item.title}`)
+            : t(`${props.item.title}をピン留め`, `Pin ${props.item.title}`)}
+          onClick={() => props.onTogglePin(props.item)}>
+          <span class="row-pin-mark" aria-hidden="true" />
+        </button>
+      </div>
     </div>
   );
 }

@@ -1,7 +1,8 @@
 import { t } from "../i18n/locale";
 import type {
-  AccountUsageResponse, ChannelHello, ClaudeSessionInfo, CodexUpdateInfo, ControlMessage,
-  HostNotice, MessageOf, SessionInfo, TailiiBotNotice,
+  AccountUsageResponse, AuthMcpServerInfo, AuthProviderStatus, ChannelHello, ClaudeSessionInfo,
+  CodexUpdateInfo, ControlMessage, HostNotice, MessageOf, SessionInfo, SubagentNode,
+  SubagentTranscriptEntry, TailiiBotNotice,
 } from "./messages";
 
 const MINUTE = 60_000;
@@ -128,4 +129,184 @@ export function createDemoData(now = Date.now()) {
       createdAt: now - 15 * MINUTE },
   ];
   return { hello, usage, claudeSessions, sessions, activity, updates, notices, appNotices };
+}
+
+export function createDemoWorkflow(sessionId: string, now = Date.now()): {
+  nodes: SubagentNode[];
+  transcripts: Record<string, SubagentTranscriptEntry[]>;
+} | undefined {
+  if (sessionId !== "demo-map") return undefined;
+  const nodes: SubagentNode[] = [
+    {
+      nodeId: "demo-swarm-ui",
+      toolUseId: "tool-swarm-ui",
+      agentType: "swarm",
+      label: "worker-ui",
+      depth: 0,
+      status: "running",
+      currentActivity: t("凡例コンポーネントのレイアウトを調整中…", "Adjusting legend component layout…"),
+      ts: now - 48_000,
+      startTs: now - 48_000,
+      model: "claude-opus-5",
+      effort: "high",
+    },
+    {
+      nodeId: "demo-sub-explore-child",
+      toolUseId: "tool-sub-explore-child",
+      parentNodeId: "demo-swarm-ui",
+      agentType: "Explore",
+      label: t("既存配色の利用箇所を調査", "Audit existing palette tokens"),
+      depth: 1,
+      status: "completed",
+      ts: now - 22_000,
+      startTs: now - 44_000,
+      model: "claude-haiku-4-5",
+      effort: "low",
+    },
+    {
+      nodeId: "demo-cmd-watch",
+      toolUseId: "tool-cmd-watch",
+      parentNodeId: "demo-swarm-ui",
+      agentType: "Bash",
+      kind: "command",
+      label: t("凡例テストを監視実行", "Watch legend tests"),
+      command: "cd /demo/town-map && npm run test:watch -- legend",
+      depth: 1,
+      status: "running",
+      currentActivity: "vitest --watch legend.test.ts",
+      ts: now - 35_000,
+      startTs: now - 35_000,
+    },
+    {
+      nodeId: "demo-swarm-verify",
+      toolUseId: "tool-swarm-verify",
+      agentType: "swarm",
+      label: "worker-verifier",
+      depth: 0,
+      status: "running",
+      currentActivity: t("境界座標のスクリーンショットを検証中…", "Verifying boundary coordinate screenshots…"),
+      ts: now - 29_000,
+      startTs: now - 29_000,
+      model: "claude-sonnet-5-5",
+      effort: "medium",
+    },
+    {
+      nodeId: "demo-sub-done",
+      toolUseId: "tool-sub-done",
+      agentType: "Plan",
+      label: t("タイル描画の最適化案を設計", "Design tile rendering optimization"),
+      depth: 0,
+      status: "completed",
+      ts: now - 110_000,
+      startTs: now - 175_000,
+      model: "claude-opus-5",
+      effort: "high",
+    },
+    {
+      nodeId: "demo-cmd-failed",
+      toolUseId: "tool-cmd-failed",
+      agentType: "Bash",
+      kind: "command",
+      label: t("CSS リントチェック", "CSS lint check"),
+      command: "npm run lint:css",
+      depth: 0,
+      status: "error",
+      exitCode: 1,
+      ts: now - 90_000,
+      startTs: now - 98_000,
+    },
+  ];
+  const transcripts: Record<string, SubagentTranscriptEntry[]> = {
+    "demo-swarm-ui": [
+      { role: "user", text: t("凡例ラベルの折り返しとコントラスト比を改善してください。", "Improve legend label wrapping and contrast ratio."), ts: now - 48_000 },
+      { role: "tool", kind: "tool_use", text: "Read src/components/MapLegend.tsx", ts: now - 42_000 },
+      { role: "assistant", text: t("`MapLegend.tsx` の折り返しルールを確認しました。長い駅名でもバッジが崩れないよう `minmax(0, 1fr)` と 2 行省略へ調整しています。", "Checked wrapping rules in `MapLegend.tsx`. Adjusting to `minmax(0, 1fr)` with 2-line clamp so long station labels keep badges aligned."), ts: now - 18_000 },
+    ],
+    "demo-sub-explore-child": [
+      { role: "assistant", text: t("配色の参照箇所は `styles/tokens.css` と `MapLegend.css` の 2 ファイル（計 14 箇所）でした。", "Found 14 palette token references across `styles/tokens.css` and `MapLegend.css`."), ts: now - 22_000 },
+    ],
+    "demo-cmd-watch": [
+      { role: "tool", kind: "tool_result", text: "DEV  v3.1.0 /demo/town-map\n\n ✓ test/legend.test.ts (8 tests) 42ms\n   ✓ wraps long station names\n   ✓ preserves dark/light contrast\n\n PASS  Waiting for file changes...", ts: now - 10_000 },
+    ],
+    "demo-swarm-verify": [
+      { role: "user", text: t("極端なズーム倍率とモバイル幅での表示崩れを検証してください。", "Verify layout at extreme zoom levels and mobile viewports."), ts: now - 29_000 },
+      { role: "tool", kind: "tool_use", text: "Bash npx playwright test tests/legend.spec.ts", ts: now - 14_000 },
+    ],
+    "demo-sub-done": [
+      { role: "assistant", text: t("### 最適化案\n- ビューポート外のタイル要求をキャンセル\n- 凡例レイヤーを独立キャンバスへ分離", "### Optimization Plan\n- Cancel off-screen tile fetches\n- Split legend layer onto a dedicated canvas"), ts: now - 110_000 },
+    ],
+    "demo-cmd-failed": [
+      { role: "tool", kind: "tool_result", text: "src/components/MapLegend.css\n  42:5  ✖  Unexpected duplicate selector \".legend-chip\"  no-duplicate-selectors\n\n1 problem (1 error, 0 warnings)", ts: now - 90_000 },
+    ],
+  };
+  return { nodes, transcripts };
+}
+
+export function createDemoAuthStatus(): {
+  providers: AuthProviderStatus[];
+  mcpServers: AuthMcpServerInfo[];
+  fetchedAt: string;
+} {
+  return {
+    providers: [
+      {
+        provider: "claude",
+        available: true,
+        loggedIn: true,
+        account: "d***@example.com",
+        method: "claude.ai",
+        plan: "max",
+        expiresAt: new Date(Date.now() + 7 * DAY).toISOString(),
+      },
+      {
+        provider: "codex",
+        available: true,
+        loggedIn: true,
+        method: "ChatGPT",
+      },
+      {
+        provider: "agy",
+        available: true,
+        loggedIn: false,
+      },
+    ],
+    mcpServers: [
+      {
+        host: "claude",
+        name: "claude.ai Gmail",
+        status: "connected",
+        canLogin: true,
+        transport: "http",
+        url: "https://gmailmcp.googleapis.com/mcp/v1",
+        detail: t("✔ 接続済み", "✔ Connected"),
+      },
+      {
+        host: "claude",
+        name: "plugin:docs:notion",
+        status: "needs_auth",
+        canLogin: true,
+        transport: "http",
+        url: "https://mcp.notion.com/mcp",
+        detail: t("! 認証が必要", "! Needs authentication"),
+      },
+      {
+        host: "claude",
+        name: "plugin:workspace:linear",
+        status: "needs_auth",
+        canLogin: true,
+        transport: "http",
+        url: "https://mcp.linear.app/mcp",
+        detail: t("! 認証が必要", "! Needs authentication"),
+      },
+      {
+        host: "codex",
+        name: "openaiDeveloperDocs",
+        status: "unsupported",
+        canLogin: false,
+        transport: "streamable_http",
+        detail: t("OAuth 非対応", "OAuth unsupported"),
+      },
+    ],
+    fetchedAt: new Date().toISOString(),
+  };
 }

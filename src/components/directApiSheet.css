@@ -1,58 +1,3 @@
-.app-bottom-action.direct-api-entry {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, .88fr);
-}
-:root[data-tailii-keyboard] .app-bottom-action.direct-api-entry,
-.app-shell[data-search-active] .app-bottom-action.direct-api-entry { display: none; }
-.app-bottom-action.direct-api-entry > button:first-child > span { min-width: 47px; }
-.app-bottom-action.direct-api-entry .direct-api-entry-button {
-  justify-content: center;
-  gap: 7px;
-  padding: 0 7px;
-  border-inline-start: 1px solid var(--line);
-  background: var(--bg);
-  color: var(--bone);
-  white-space: nowrap;
-  font-size: 15px;
-  transition: background-color 170ms ease, color 170ms ease;
-}
-.app-bottom-action.direct-api-entry .direct-api-entry-button .api-icon {
-  display: inline-block;
-  align-self: auto;
-  min-width: 0;
-  padding: 0;
-  clip-path: none;
-  background: currentColor;
-  color: var(--run);
-  transition: transform 170ms ease;
-}
-.app-bottom-action.direct-api-entry .direct-api-entry-label {
-  align-self: center;
-  justify-items: start;
-  gap: 2px;
-  min-width: 0;
-  padding: 0;
-  clip-path: none;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-}
-.direct-api-entry-button small {
-  color: var(--run);
-  font-size: 11px;
-  line-height: 1.3;
-}
-.app-bottom-action.direct-api-entry .direct-api-entry-button[data-waiting="true"] :is(small, .api-icon) { color: var(--muted); }
-@media (hover: hover) {
-  .app-bottom-action.direct-api-entry .direct-api-entry-button:hover { background: var(--surface-live); }
-  .app-bottom-action.direct-api-entry .direct-api-entry-button:not([data-waiting="true"]):hover .api-icon { transform: translateY(-2px); }
-}
-:root[data-tailii-pointer] .app-bottom-action.direct-api-entry .direct-api-entry-button:focus-visible,
-.app-bottom-action.direct-api-entry .direct-api-entry-button:focus-visible {
-  outline: 2px solid var(--run);
-  outline-offset: -3px;
-}
-
 .sheet.direct-api-sheet {
   --direct-api-gutter: clamp(13px, 4.4vw, 22px);
   --direct-api-accent: var(--run);
@@ -157,6 +102,28 @@
   text-decoration: none;
   transition: background-color 160ms ease, color 160ms ease, border-color 160ms ease;
 }
+.direct-api-models {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(100px, .85fr) minmax(0, 1.35fr);
+  align-items: start;
+  gap: 8px;
+}
+.direct-api-field {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.direct-api-field > span,
+.direct-api-budget > span {
+  font-size: 12px;
+  font-weight: 750;
+  color: var(--muted);
+}
+.direct-api-budget {
+  display: grid;
+  gap: 5px;
+}
 .direct-api-icon-button { padding: 0 7px; color: var(--muted); }
 .direct-api-button { padding: 0 10px; border: 1px solid var(--line); font-size: 13px; font-weight: 850; }
 .direct-api-sheet :is(button, a, select, textarea, input, summary):focus-visible {
@@ -244,17 +211,11 @@
   white-space: nowrap;
 }
 
-.direct-api-models,
 .direct-api-grid {
   display: grid;
   min-width: 0;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
-}
-.direct-api-models {
-  grid-template-columns: minmax(100px, 1fr) minmax(0, 1.8fr);
-  align-items: start;
-  gap: 10px;
 }
 .direct-api-content label {
   display: grid;
@@ -276,52 +237,6 @@
   font: 500 16px/1.4 var(--body-font);
 }
 .direct-api-content select { height: 44px; }
-.direct-api-picker {
-  position: relative;
-  display: flex;
-  align-items: center;
-}
-.direct-api-picker select {
-  appearance: none;
-  padding-inline: 33px 24px;
-  text-overflow: ellipsis;
-  font-weight: 800;
-}
-.direct-api-picker .api-icon {
-  position: absolute;
-  z-index: 1;
-  inset-inline-start: 10px;
-  color: var(--direct-api-accent);
-  pointer-events: none;
-}
-.direct-api-picker .api-icon:last-child { inset-inline: auto 7px; color: var(--muted); }
-.direct-api-picker:has(select:disabled) .api-icon:last-child { opacity: .55; }
-/* Safariの選択UIを保ち、選択後のモデル名は折り返して表示する。 */
-.direct-api-model-picker select {
-  position: absolute;
-  z-index: 1;
-  inset: 0;
-  height: 100%;
-  opacity: 0;
-}
-.direct-api-model-selected {
-  display: grid;
-  align-content: center;
-  width: 100%;
-  min-height: 44px;
-  padding: 8px 24px 8px 33px;
-  border: 1px solid var(--line);
-  background: var(--surface);
-  color: var(--bone);
-  font-size: 16px;
-  line-height: 1.25;
-  font-weight: 800;
-  overflow-wrap: anywhere;
-}
-.direct-api-model-picker:has(select:focus-visible) .direct-api-model-selected {
-  outline: 2px solid var(--direct-api-accent);
-  outline-offset: -2px;
-}
 .direct-api-model-date { white-space: nowrap; }
 
 .direct-api-composer {
@@ -637,17 +552,11 @@
 @media (max-width: 360px) {
   .direct-api-models { gap: 7px; }
   .direct-api-models[data-long-model="true"] { grid-template-columns: minmax(0, 1fr); }
-  .direct-api-picker select { padding-inline: 27px 19px; }
-  .direct-api-model-selected { padding-inline: 27px 19px; }
-  .direct-api-picker .api-icon { inset-inline-start: 6px; }
-  .direct-api-picker .api-icon:last-child { inset-inline: auto 3px; }
   .direct-api-history-row { gap: 5px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .direct-api-sheet *,
-  .direct-api-sheet *::after,
-  .app-bottom-action.direct-api-entry .direct-api-entry-button,
-  .app-bottom-action.direct-api-entry .direct-api-entry-button .api-icon {
+  .direct-api-sheet *::after {
     animation: none !important;
     transition: none !important;
   }

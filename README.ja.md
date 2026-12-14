@@ -102,7 +102,7 @@ Claude Code / Codex の通常会話で、目視確認が必要な箇所をカー
 ## 仕組みとセキュリティ
 
 - **待受範囲**: HTTP / WebSocket サーバーは `127.0.0.1` のみにバインドします。外部端末からの接続は `tailscale serve` や SSH ポートフォワードなど、認証済みの経路を使う前提です。
-- **Origin 検査**: `/ws` は既定で `http(s)://localhost`、`127.0.0.1`、`[::1]`、`https://*.ts.net` のみ許可します。リバースプロキシ等で別ドメインを使う場合は `--allow-origin` で明示します。
+- **Origin 検査**: `/ws` は既定で自サーバー待受ポートの `http://localhost:<port>`・`http://127.0.0.1:<port>`・`http://[::1]:<port>`、ループバック HTTPS（443 または待受ポート）、および `https://*.ts.net` のみ許可します。Vite 開発サーバー（`http://localhost:5173`）やリバースプロキシ等で別 Origin を使う場合は `--allow-origin` で明示します。
 - **中継構造**: WebSocket 接続ごとに `tailii-host engine` を起動して会話と設問を中継し、ツール承認は会話ごとの `tailii-host serve --session <名前>` チャネルで扱います。ブラウザー側からは単一の `/ws` 接続にまとまります。
 - **HTTP エンドポイント**: 静的ファイル配信（Brotli / gzip 圧縮対応）のほか、`/health`、`/ws`、`/media/<token>`（一時トークン付きメディア配信）、`/tunnel/<token>`（ローカル開発サーバーへの HTTP / WebSocket プロキシ）を提供します。
 - **データの保存先**:

@@ -2,7 +2,7 @@
   position: fixed;
   inset: 0;
   margin: 0 auto;
-  padding: 0;
+  padding: var(--safe-top, 0px) 0 0;
   border: 0;
   width: min(100%, 460px);
   max-width: none;
@@ -15,6 +15,27 @@
   border-inline: 1px solid var(--line);
 }
 .wp-overlay::backdrop { background: rgb(10 9 8 / .78); }
+.wp-overlay[open][data-motion="enter"] {
+  animation: wp-restore-in 235ms cubic-bezier(.2, .88, .3, 1) both;
+}
+.wp-overlay[open][data-motion="enter"]::backdrop {
+  animation: tailii-backdrop-in 170ms ease-out both;
+}
+.wp-overlay[open][data-motion="minimize"] {
+  animation: wp-minimize-out 185ms cubic-bezier(.4, 0, .2, 1) both;
+  pointer-events: none;
+}
+.wp-overlay[open][data-motion="minimize"]::backdrop {
+  animation: tailii-backdrop-out 170ms ease-out both;
+}
+@keyframes wp-restore-in {
+  from { opacity: .35; transform: translate3d(0, 28%, 0) scale(.86); border-radius: 18px; }
+  to { opacity: 1; transform: none; border-radius: 0; }
+}
+@keyframes wp-minimize-out {
+  from { opacity: 1; transform: none; border-radius: 0; }
+  to { opacity: 0; transform: translate3d(0, 34%, 0) scale(.76); border-radius: 20px; }
+}
 .wp-overlay:not([open]),
 .wp-overlay[data-presented="false"] {
   display: flex;
@@ -139,7 +160,7 @@
   inset: 0;
   z-index: 2;
   overflow-y: auto;
-  padding: 10px;
+  padding: 10px 10px max(10px, env(safe-area-inset-bottom, 0px));
   background: var(--bg);
 }
 .wp-servers-head {
@@ -211,6 +232,7 @@
   position: relative;
   flex: 1;
   min-height: 0;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 .wp-frames[data-hidden="true"] { visibility: hidden; }
 .wp-frame-slot {
@@ -258,6 +280,10 @@
 .wp-retry-btn { gap: 6px; }
 
 @media (prefers-reduced-motion: reduce) {
-  .wp-live-dot, .wp-loading-line { animation: none; }
+  .wp-live-dot, .wp-loading-line,
+  .wp-overlay[open][data-motion="enter"],
+  .wp-overlay[open][data-motion="enter"]::backdrop,
+  .wp-overlay[open][data-motion="minimize"],
+  .wp-overlay[open][data-motion="minimize"]::backdrop { animation: none; }
   .wp-route-dot, .wp-tab, .wp-server-row { transition: none; }
 }

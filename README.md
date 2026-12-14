@@ -102,7 +102,7 @@ Supports edge-swipe back navigation, pull-down sheet dismissal, keyboard swipe-d
 ## Architecture and security
 
 - **Loopback only**: Binds strictly to `127.0.0.1`. Remote access is expected to pass through an authenticated channel such as `tailscale serve` or SSH port forwarding.
-- **Origin enforcement**: `/ws` allows `http(s)://localhost`, `127.0.0.1`, `[::1]`, and `https://*.ts.net` by default. Pass `--allow-origin` for additional origins behind a reverse proxy.
+- **Origin enforcement**: `/ws` allows `http://localhost:<port>`, `http://127.0.0.1:<port>`, `http://[::1]:<port>` (matching the server's listen port), HTTPS loopback (`:443` or listen port), and `https://*.ts.net` by default. Pass `--allow-origin` for additional origins (such as `http://localhost:5173` during `npm run dev` or a reverse proxy).
 - **Process model**: Each WebSocket connection spawns `tailii-host engine` for sessions and questions, and opens per-session `tailii-host serve --session <name>` channels for tool approvals, all multiplexed over `/ws`.
 - **HTTP endpoints**: Serves static assets (with Brotli/gzip compression), `/health`, `/ws`, `/media/<token>` (ephemeral token-gated media streaming), and `/tunnel/<token>` (local dev server HTTP/WebSocket proxy).
 - **Where data lives**:

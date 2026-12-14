@@ -1,5 +1,5 @@
 import type { KyubiTailSlot } from "../domain/sessionFilters";
-import { mouthAt, mouthBeats, newProgressCue, progressCueIsCurrent, type ProgressCue } from "./characterReaction";
+import { mouthAt, mouthBeats } from "./characterReaction";
 import { createTailRenderer } from "./drawTails";
 import { createSideWalk, sideTailLayout, type WalkPose } from "./sideWalk";
 import { standingFloorRatio, walkSprite } from "./walkSprite";
@@ -75,7 +75,6 @@ export function animateStage(
   let interactionMs = 0;
   let pinReaction: { key: string; startedAt?: number } | undefined;
   let revealSway: { dragging: boolean; seconds: number } | undefined;
-  let queuedSpeech: ProgressCue | undefined;
   let queuedVoiceText: string | undefined;
   let lastVoiceCueSeq: number | undefined;
   let smoothedVoiceMouth = 0;
@@ -121,7 +120,7 @@ export function animateStage(
     interactionMs = 0;
     pinReaction = undefined;
     revealSway = undefined;
-    speech = queuedSpeech = undefined;
+    speech = undefined;
     queuedVoiceText = undefined;
     smoothedVoiceMouth = 0;
   }
@@ -206,6 +205,11 @@ export function animateStage(
       pinReaction = undefined;
       revealSway = undefined;
     }
+    if (turn >= .5) {
+      smoothedVoiceMouth = 0;
+      speech = undefined;
+      queuedVoiceText = undefined;
+    }
     if (turn < .5 && canDrawRig() && rig) {
       const attention = state.attention ?? (tailsDrawn ? pinFlick?.key : undefined);
       const reaction = characterState(state.slots, positions, state.pending, attention, movingLayout.face);
@@ -220,7 +224,8 @@ export function animateStage(
       if (!reduced) {
         const rawVoice = voiceAmplitude?.() ?? 0;
         const liveMouth = Number.isFinite(rawVoice) ? Math.max(0, Math.min(1, rawVoice)) : 0;
-        const alpha = liveMouth > smoothedVoiceMouth ? .55 : .35;
+        const tauMs = liveMouth > smoothedVoiceMouth ? 20 : 38;
+        const alpha = delta > 0 ? 1 - Math.exp(-delta / tauMs) : (liveMouth > smoothedVoiceMouth ? .55 : .35);
         smoothedVoiceMouth += (liveMouth - smoothedVoiceMouth) * alpha;
         if (smoothedVoiceMouth < .005 && liveMouth <= .01) smoothedVoiceMouth = 0;
         if (liveMouth > .01 || smoothedVoiceMouth > .015) {
@@ -236,11 +241,6 @@ export function animateStage(
             const opening = mouthAt(speech.beats, now - speech.start);
             if (opening === undefined) speech = undefined;
             else reaction.mouthOpen = opening;
-          }
-          if (!speech && queuedSpeech) {
-            speech = { start: now, beats: mouthBeats(queuedSpeech.text) };
-            queuedSpeech = undefined;
-            reaction.mouthOpen = 0;
           }
         }
       }
@@ -426,13 +426,12 @@ export function animateStage(
       if (next.positions !== state?.positions && layout) {
         adjustedPositions = next.stance === "stand" ? standingTailPositions(next.positions, layout.root, viewport) : next.positions;
       }
-      if (!reduced && !document.hidden && (!state || active())) {
-        if (queuedSpeech && !progressCueIsCurrent(queuedSpeech, next)) queuedSpeech = undefined;
-        queuedSpeech = newProgressCue(state, next) ?? queuedSpeech;
-      }
       if (next.voiceCue && next.voiceCue.seq !== lastVoiceCueSeq) {
         lastVoiceCueSeq = next.voiceCue.seq;
-        if (!next.voiceCue.hasAudio && next.voiceCue.text.trim() && !reduced && !document.hidden && (!state || active())) {
+        if (next.voiceCue.hasAudio) {
+          speech = undefined;
+          queuedVoiceText = undefined;
+        } else if (next.voiceCue.text.trim() && !reduced && !document.hidden && (!state || active())) {
           queuedVoiceText = next.voiceCue.text;
         }
       }

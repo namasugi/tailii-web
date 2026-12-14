@@ -39,6 +39,7 @@ const NoticePreferencesSheet = lazy(() => import("./NoticePreferencesSheet"), { 
 const NoticesSheet = lazy(() => import("./NoticesSheet"), { export: "NoticesSheet" });
 const SessionDetailSheet = lazy(() => import("./SessionDetailSheet"), { export: "SessionDetailSheet" });
 const SettingsSheet = lazy(() => import("./SettingsSheet"), { export: "SettingsSheet" });
+const AuthSheet = lazy(() => import("./AuthSheet"), { export: "AuthSheet" });
 const WebPreviewOverlay = lazy(() => import("./WebPreviewOverlay"), { export: "WebPreviewOverlay" });
 
 type Plane = "usage" | "notices" | "settings" | "connection";
@@ -115,6 +116,7 @@ export function App(props: { store: AppStore }) {
     void audio.playSfx("sheetClose");
   });
   const [newSession, setNewSession] = createSignal<"closed" | "open" | "background">("closed");
+  const [authOpen, setAuthOpen] = createSignal(false);
   const [pinCue, setPinCue] = createSignal<KyubiStageProps["pinCue"]>();
   let shell!: HTMLElement;
   let revealTails: SheetReveal | undefined;
@@ -146,19 +148,20 @@ export function App(props: { store: AppStore }) {
   onSettled(() => () => audio.dispose());
   onSettled(() => {
     syncDocumentLang();
-    let unlocked = false;
-    const unlockOnce = () => {
-      if (unlocked) return;
-      unlocked = true;
+    const unlockOnGesture = () => {
+      const prefs = audio.preferences();
+      if (!prefs.sfxEnabled && !prefs.voiceEnabled) return;
       void audio.unlock();
-      document.removeEventListener("pointerdown", unlockOnce, true);
-      document.removeEventListener("keydown", unlockOnce, true);
     };
-    document.addEventListener("pointerdown", unlockOnce, true);
-    document.addEventListener("keydown", unlockOnce, true);
+    document.addEventListener("pointerdown", unlockOnGesture, true);
+    document.addEventListener("touchstart", unlockOnGesture, { capture: true, passive: true });
+    document.addEventListener("touchend", unlockOnGesture, { capture: true, passive: true });
+    document.addEventListener("keydown", unlockOnGesture, true);
     return () => {
-      document.removeEventListener("pointerdown", unlockOnce, true);
-      document.removeEventListener("keydown", unlockOnce, true);
+      document.removeEventListener("pointerdown", unlockOnGesture, true);
+      document.removeEventListener("touchstart", unlockOnGesture, true);
+      document.removeEventListener("touchend", unlockOnGesture, true);
+      document.removeEventListener("keydown", unlockOnGesture, true);
     };
   });
   createEffect(() => {
@@ -215,6 +218,10 @@ export function App(props: { store: AppStore }) {
       keyboardOpen = atNormalScale && keyboardResized && (!!editing || keyboardOpen);
       root.toggleAttribute("data-tailii-keyboard", keyboardOpen);
       root.style.setProperty("--tailii-app-height", keyboardOpen && visible < height ? `${visible}px` : "");
+      root.style.setProperty(
+        "--tailii-keyboard-inset",
+        keyboardOpen && visible < height ? `${Math.max(0, Math.round(height - visible - viewport.offsetTop))}px` : "",
+      );
       positionSearch();
       // 検索欄は可視領域の上部に留める。外側の領域をスクロールしてフォーカスを追わない。
       if (focused && editing && resized && atNormalScale && !focused.matches(".session-search input")) {
@@ -242,6 +249,7 @@ export function App(props: { store: AppStore }) {
       document.removeEventListener("focusout", afterFocusChange);
       window.clearTimeout(settleTimer);
       root.style.removeProperty("--tailii-app-height");
+      root.style.removeProperty("--tailii-keyboard-inset");
       root.style.removeProperty("--tailii-search-top");
       root.removeAttribute("data-tailii-keyboard");
     };
@@ -526,6 +534,20 @@ export function App(props: { store: AppStore }) {
             onSearchBody={store.searchBody}
             onOpen={openDetail}
             onTogglePin={togglePinFromList}
+            onMarkRead={store.markRead}
+            onClearCache={(item) => {
+              store.clearSessionCache(item);
+              void audio.playSfx("tap");
+            }}
+            onKillSession={(item) => {
+              void audio.playSfx("tap");
+              return store.killSession(item);
+            }}
+            onDeleteSession={(item) => {
+              void audio.playSfx("tap");
+              return store.deleteConversation(item);
+            }}
+            onRenameSession={store.renameSession}
           />
         </div>
       </div>
@@ -580,10 +602,11 @@ export function App(props: { store: AppStore }) {
                   onDisconnect={store.disconnect}
                   onResetUrl={store.resetUrl}
                   onDemo={store.setDemo}
+                  onOpenAuth={() => { setAuthOpen(true); void audio.playSfx("sheetOpen"); }}
                 />
               </Match>
               <Match when={current.name === "settings"}>
-                <SettingsSheet audio={audio} />
+                <SettingsSheet audio={audio} onOpenAuth={() => { setAuthOpen(true); void audio.playSfx("sheetOpen"); }} />
               </Match>
               <Match when={current.name === "usage"}>
                 <AccountUsageSheet
@@ -723,15 +746,34 @@ export function App(props: { store: AppStore }) {
               void audio.playSfx("sheetClose");
             }} />
         )}</Show>
+        <Show when={authOpen()}>
+          <AuthSheet
+            open={authOpen()}
+            store={store.auth}
+            connected={connected()}
+            demo={store.demo()}
+            onClose={() => {
+              setAuthOpen(false);
+              void audio.playSfx("sheetClose");
+            }}
+          />
+        </Show>
         <Show when={newSession() !== "closed"}>
           <NewSessionSheet store={store} open={newSession() === "open"}
             onClose={creating => {
               setNewSession(creating ? "background" : "closed");
               void audio.playSfx("sheetClose");
             }}
-            onCreated={(item, foreground) => {
+            onCreated={(item, foreground, initialMessage) => {
               const showConversation = foreground && newSession() === "open";
               store.registerNewSession(item);
+              if (initialMessage) {
+                store.chat.queueInitialMessage(item.key, initialMessage, {
+                  sessionName: item.sessionName,
+                  item,
+                  sendInBackground: !showConversation,
+                });
+              }
               setNewSession("closed");
               if (showConversation) openDetail(item);
             }} />
@@ -767,6 +809,7 @@ export function App(props: { store: AppStore }) {
                 badge: "WEB",
                 title: webPreview.selected()?.label ?? t("ブラウザ", "Browser"),
                 count: webPreview.previews().length,
+                phase: webPreview.selected()?.phase,
                 active: !webPreview.presented() && webPreview.previews().length > 0,
                 onRestore: () => { minimize.removeKind("web"); webPreview.restore(); },
                 onClose: () => webPreview.closeAll(),
@@ -785,6 +828,7 @@ export function App(props: { store: AppStore }) {
                 badge: "IMG",
                 title: imagePreview.activeItem()?.title ?? t("画像", "Image"),
                 count: imagePreview.tabs().length,
+                thumbnailUrl: imagePreview.stateFor(imagePreview.activeItem()).url ?? imagePreview.activeItem()?.thumbnailUrl,
                 active: !imagePreview.presented() && imagePreview.tabs().length > 0,
                 onRestore: () => { minimize.removeKind("images"); imagePreview.restore(); },
                 onClose: () => imagePreview.closeAll(),

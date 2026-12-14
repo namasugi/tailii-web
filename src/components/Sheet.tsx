@@ -19,6 +19,7 @@ export interface SheetProps {
   swipeToDismiss?: true | "header";
   swipeDownToDismiss?: "header" | "when-body-fits";
   skipHistory?: boolean;
+  preventClose?: boolean;
 }
 
 const openSheets: HTMLDialogElement[] = [];
@@ -28,6 +29,20 @@ export { topSheetElement };
 
 function syncTopSheet(): void {
   setTopSheetElement(openSheets.at(-1));
+}
+
+export function registerTopLayerDialog(dialog: HTMLDialogElement): void {
+  const index = openSheets.indexOf(dialog);
+  if (index !== -1) openSheets.splice(index, 1);
+  openSheets.push(dialog);
+  syncTopSheet();
+}
+
+export function unregisterTopLayerDialog(dialog: HTMLDialogElement): void {
+  const index = openSheets.indexOf(dialog);
+  if (index === -1) return;
+  openSheets.splice(index, 1);
+  syncTopSheet();
 }
 
 export function isTopSheet(dialog: Element | null | undefined): boolean {
@@ -101,7 +116,7 @@ export function Sheet(props: SheetProps) {
   const dismiss: SheetDismiss = (after) => dismissWithMode(after, false);
 
   function dismissWithMode(after?: () => void, immediate = false): boolean {
-    if (!dialog?.open || closing) return false;
+    if (!dialog?.open || closing || (props.preventClose && !after)) return false;
     closing = after ?? props.onClose;
     if (isLastSheet() && (!after || previewingBackground)) {
       revealedBackground = true;
@@ -137,7 +152,7 @@ export function Sheet(props: SheetProps) {
     let bodyFitsRaf: number | undefined;
     const syncBodyFits = () => {
       if (!body.isConnected) return;
-      const fits = body.scrollHeight <= body.clientHeight;
+      const fits = body.scrollHeight <= body.clientHeight + 1;
       if (body.hasAttribute("data-sheet-body-fits") !== fits) {
         body.toggleAttribute("data-sheet-body-fits", fits);
       }
@@ -163,7 +178,7 @@ export function Sheet(props: SheetProps) {
     }
     if (props.swipeToDismiss) swipe = bindSheetSwipe(
       dialog, props.swipeToDismiss === "header" ? header : dialog,
-      () => !closing && isTopSheet(dialog), dismiss,
+      () => !closing && !props.preventClose && isTopSheet(dialog), dismiss,
       (progress) => {
         if (progress !== undefined) {
           if (!isLastSheet()) return;
@@ -175,7 +190,7 @@ export function Sheet(props: SheetProps) {
         }
       },
       props.swipeDownToDismiss ? target => header.contains(target)
-        || (body.hasAttribute("data-sheet-body-fits") && body.contains(target) && body.scrollHeight <= body.clientHeight)
+        || (body.hasAttribute("data-sheet-body-fits") && body.contains(target) && body.scrollHeight <= body.clientHeight + 1)
         : undefined,
     );
     props.dismissRef?.(dismiss);
@@ -215,12 +230,16 @@ export function Sheet(props: SheetProps) {
         onAnimationEnd={(event) => {
           if (event.target !== dialog) return;
           if (event.animationName === "tailii-sheet-exit") finish();
-          else if (event.animationName === "tailii-sheet-enter" && dialog.dataset.motion === "enter") delete dialog.dataset.motion;
+          else if ((event.animationName === "tailii-sheet-enter" || event.animationName === "img-preview-in") && dialog.dataset.motion === "enter") {
+            delete dialog.dataset.motion;
+          }
         }}
         onAnimationCancel={(event) => {
           if (event.target !== dialog) return;
           if (event.animationName === "tailii-sheet-exit") finish();
-          else if (event.animationName === "tailii-sheet-enter" && dialog.dataset.motion === "enter") delete dialog.dataset.motion;
+          else if ((event.animationName === "tailii-sheet-enter" || event.animationName === "img-preview-in") && dialog.dataset.motion === "enter") {
+            delete dialog.dataset.motion;
+          }
         }}
       >
         <header class={props.headerClass ?? "sheet-header"} ref={header} data-sheet-header="">

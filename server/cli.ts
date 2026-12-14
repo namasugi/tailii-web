@@ -9,23 +9,31 @@ const HELP = `使い方: tailii-web [オプション]
   --static-dir <場所>    静的ファイルの配信ディレクトリ
   --allow-origin <URL>   許可する WebSocket Origin (複数指定可)
   --host-cli <場所>      tailii-host CLI の JavaScript ファイル
+  --verbose, -v          ホストエンジンの通常ログも含めて詳細表示
   --help, -h             このヘルプを表示
 `;
 
-function parseOptions(args: string[]) {
+export function parseOptions(args: string[]) {
   let port = DEFAULT_WEB_PORT;
   let staticDir = fileURLToPath(new URL("../dist", import.meta.url));
   let hostCliPath: string | undefined;
+  let verbose: boolean | undefined;
   const allowedOrigins: string[] = [];
 
   for (let index = 0; index < args.length; index++) {
     const flag = args[index];
     if (flag === "--help" || flag === "-h") return;
+    if (flag === "--verbose" || flag === "-v") {
+      verbose = true;
+      continue;
+    }
     if (flag !== "--port" && flag !== "--static-dir" && flag !== "--allow-origin" && flag !== "--host-cli") {
       throw new Error("不明なオプションです: " + flag);
     }
     const value = args[++index];
-    if (!value || value.startsWith("--")) throw new Error(flag + " の値を指定してください。");
+    if (!value || value.startsWith("-") && (flag === "--port" || flag === "--allow-origin" || value.startsWith("--") || value === "-h" || value === "-v")) {
+      throw new Error(flag + " の値を指定してください。");
+    }
 
     switch (flag) {
       case "--port":
@@ -44,7 +52,7 @@ function parseOptions(args: string[]) {
     }
   }
 
-  return { port, staticDir, hostCliPath, allowedOrigins };
+  return { port, staticDir, hostCliPath, allowedOrigins, ...(verbose !== undefined ? { verbose } : {}) };
 }
 
 async function main(): Promise<void> {

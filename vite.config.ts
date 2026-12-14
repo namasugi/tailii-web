@@ -7,10 +7,10 @@ export default defineConfig({
   plugins: [solid()],
   server: {
     proxy: {
-      "/ws": { target: gateway, ws: true },
-      "/health": { target: gateway, ws: true },
-      "/media": { target: gateway },
-      "/tunnel": { target: gateway, ws: true },
+      "/ws": { target: gateway, ws: true, changeOrigin: true },
+      "/health": { target: gateway, ws: true, changeOrigin: true },
+      "/media": { target: gateway, changeOrigin: true },
+      "/tunnel": { target: gateway, ws: true, changeOrigin: true },
     },
   },
 });

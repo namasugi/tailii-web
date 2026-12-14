@@ -30,6 +30,8 @@ const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 interface OriginOptions {
   allowedOrigins?: readonly string[];
   allowMissingOrigin?: boolean;
+  /** ループバック Origin の許可ポートを自サーバー待ち受けポートに限定する。 */
+  listenPort?: number;
 }
 
 export function isAllowedWebSocketOrigin(origin: string | undefined, options?: OriginOptions): boolean {
@@ -43,8 +45,24 @@ export function isAllowedWebSocketOrigin(origin: string | undefined, options?: O
   }
   if (url.origin !== origin || url.origin === "null") return false;
   if (options?.allowedOrigins?.includes(origin)) return true;
-  if (url.protocol === "http:") return LOOPBACK_HOSTS.has(url.hostname);
-  return url.protocol === "https:" && (LOOPBACK_HOSTS.has(url.hostname) || TAILSCALE_HOST.test(url.hostname));
+  if (url.protocol === "http:") {
+    if (!LOOPBACK_HOSTS.has(url.hostname)) return false;
+    if (options?.listenPort !== undefined) {
+      const originPort = url.port ? Number(url.port) : 80;
+      return originPort === options.listenPort;
+    }
+    return true;
+  }
+  if (url.protocol === "https:") {
+    if (TAILSCALE_HOST.test(url.hostname)) return true;
+    if (!LOOPBACK_HOSTS.has(url.hostname)) return false;
+    if (options?.listenPort !== undefined) {
+      const originPort = url.port ? Number(url.port) : 443;
+      return originPort === 443 || originPort === options.listenPort;
+    }
+    return true;
+  }
+  return false;
 }
 
 export function webSocketTextToNdjson(text: string): string {
@@ -173,6 +191,42 @@ interface HostEngineOptions {
   hostCliPath?: string;
   hostNodePath?: string;
   log?: (message: string) => void;
+  verbose?: boolean;
+}
+
+const MAX_SUPPRESSED_STDERR_LINES = 20;
+
+const ROUTINE_HOST_STDERR_PATTERNS: readonly RegExp[] = [
+  /^\[tailii-host engine\] 起動（横断制御チャネル）$/,
+  /^\[tailii-host engine\] channel_hello negotiated\b/,
+  /^\[tailii-host engine\] remote relay listening on /,
+  /^\[tailii-host engine\] stale dist を検出、再起動のため終了$/,
+  /^\[tailii-host engine\] Codex Remote Control:/,
+  /^\[tailii-host engine\] Codex App Server 非推奨通知（利用者には表示しない）:/,
+  /^\[tailii-host engine\] Codex App Server daemon\b.*(?:入れ替えた|起動し直した)$/,
+  /^\[tailii-host serve\] socket: /,
+  /^\[tailii-host serve\] listening on /,
+  /^\[tailii-host serve\] hook クライアント接続$/,
+  /^\[tailii-host serve\] hook クライアント切断$/,
+  /^\[tailii-host serve\] 同じクライアントの再接続へ listener を引き継ぐ$/,
+  /^\[tailii-host serve\] stdin→broadcast: EOF$/,
+  /^\[tailii-host serve\] stale dist を検出、再起動のため終了$/,
+];
+
+const DISCONNECT_WRITE_NOISE_PATTERNS: readonly RegExp[] = [
+  /^\[tailii-host (?:engine|serve)\] .*?(?:書込失敗|送出失敗).*?(?:EPIPE|ERR_STREAM_DESTROYED|broken pipe|write after end|destroyed)/i,
+  /\b(?:EPIPE|ERR_STREAM_DESTROYED)\b/,
+];
+
+export function isRoutineHostStderrLine(line: string, stopping = false): boolean {
+  if (ROUTINE_HOST_STDERR_PATTERNS.some((pattern) => pattern.test(line))) return true;
+  if (stopping && DISCONNECT_WRITE_NOISE_PATTERNS.some((pattern) => pattern.test(line))) return true;
+  return false;
+}
+
+export function formatHostStderrLine(line: string, channel: "engine" | "serve"): string {
+  if (line.startsWith("[tailii-host ")) return line;
+  return (channel === "serve" ? "[tailii-host serve] " : "[tailii-host engine] ") + line;
 }
 
 export function resolveHostEngineCommand(options: HostEngineOptions = {}): { command: string; args: string[] } {
@@ -200,21 +254,36 @@ export function createHostEngineBridge(options: HostEngineOptions = {}): CreateE
 
 function createHostBridge(options: HostEngineOptions, argv: string[]): CreateEngine {
   const log = options.log ?? console.error;
+  const channel: "engine" | "serve" = argv[0] === "serve" ? "serve" : "engine";
 
   return async ({ input, output, signal }) => {
+    const verbose = options.verbose ?? process.env.TAILII_DEBUG === "1";
     const { command, args } = resolveHostCommand(options, argv);
     const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"] });
     let failure: Error | undefined;
     let termTimer: NodeJS.Timeout | undefined;
     let killTimer: NodeJS.Timeout | undefined;
     let exited = false;
+    let stopping = false;
+    let loggedAny = false;
     const disconnectSignals = new Set<NodeJS.Signals>();
+    const suppressedLines: string[] = [];
+
+    function flushSuppressedLines(): void {
+      if (suppressedLines.length === 0) return;
+      if (loggedAny) {
+        log((channel === "serve" ? "[tailii-host serve]" : "[tailii-host engine]") + " 異常終了前の省略ログ:");
+      }
+      for (const line of suppressedLines) log(line);
+      suppressedLines.length = 0;
+    }
 
     function stopChildWith(childSignal: NodeJS.Signals): void {
       if (child.kill(childSignal) && signal?.aborted) disconnectSignals.add(childSignal);
     }
 
     function stop(): void {
+      stopping = true;
       if (exited || termTimer) return;
       input.unpipe(child.stdin);
       child.stdin.end();
@@ -263,7 +332,17 @@ function createHostBridge(options: HostEngineOptions, argv: string[]): CreateEng
     let stderrLine = "";
     let truncated = false;
     function logStderrLine(): void {
-      if (stderrLine || truncated) log("ホストエンジンの標準エラー: " + stderrLine + (truncated ? "…" : ""));
+      if (stderrLine || truncated) {
+        const raw = stderrLine + (truncated ? "…" : "");
+        const formatted = formatHostStderrLine(raw, channel);
+        if (verbose || !isRoutineHostStderrLine(raw, stopping || Boolean(signal?.aborted))) {
+          loggedAny = true;
+          log(formatted);
+        } else {
+          if (suppressedLines.length >= MAX_SUPPRESSED_STDERR_LINES) suppressedLines.shift();
+          suppressedLines.push(formatted);
+        }
+      }
       stderrLine = "";
       truncated = false;
     }
@@ -284,9 +363,14 @@ function createHostBridge(options: HostEngineOptions, argv: string[]): CreateEng
     try {
       const status = await closed;
       await stdout;
-      if (failure) throw failure;
+      if (failure) {
+        flushSuppressedLines();
+        throw failure;
+      }
       if (status.code !== 0 && !(status.signal && disconnectSignals.has(status.signal))) {
-        throw new Error("ホストエンジンが異常終了しました (" + (status.signal ?? status.code) + ")。");
+        flushSuppressedLines();
+        const label = channel === "serve" ? "承認チャネル" : "ホストエンジン";
+        throw new Error(label + "が異常終了しました (" + (status.signal ?? status.code) + ")。");
       }
     } finally {
       clearTimeout(termTimer);
@@ -451,10 +535,11 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
 
   server.on("upgrade", (request, socket, head) => {
     const pathname = requestPath(request.url ?? "");
+    const originOptions: OriginOptions = { ...options, listenPort: listeningPort };
     if (pathname.startsWith("/tunnel/")) {
       socket.once("error", () => socket.destroy());
       const origin = request.headers.origin;
-      const originOk = origin === "null" || isAllowedWebSocketOrigin(origin, options);
+      const originOk = origin === "null" || isAllowedWebSocketOrigin(origin, originOptions);
       if (closing || !originOk) {
         const status = closing ? 503 : 403;
         socket.end(
@@ -467,7 +552,7 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
       return;
     }
     const status = pathname !== WS_PATH ? 404
-      : !isAllowedWebSocketOrigin(request.headers.origin, options) ? 403
+      : !isAllowedWebSocketOrigin(request.headers.origin, originOptions) ? 403
       : closing || connections.size >= (options.maxConnections ?? 16) ? 503
       : undefined;
     if (status) {
@@ -504,7 +589,10 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
       const approvals = createApprovalRelay({
         sendLine,
         createOutput: createNdjsonOutput,
-        start: options.createApproval ?? ((session, streams) => createHostBridge(options, ["serve", "--session", session])(streams)),
+        start: options.createApproval ?? ((session, streams) => createHostBridge(options, ["serve", "--session", session])(streams).catch((error: unknown) => {
+          if (!streams.signal?.aborted) log("承認チャネルの処理に失敗しました: " + errorMessage(error));
+          throw error;
+        })),
         signal: controller.signal,
       });
       const drawings = {

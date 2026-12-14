@@ -67,8 +67,19 @@ const MESSAGE_TYPES = new Set<ControlMessageType>([
   "session_list_response", "session_processing_state", "session_liveness_event", "pane_preview", "session_preview_watch",
   "account_usage_request", "account_usage_response", "claude_session_list_request",
   "claude_session_list_response", "session_search_request", "session_search_response",
-  "session_agent_counts", "question_dismiss", "error", "task_notification", "tailii_bot_request", "tailii_bot_result",
-  "session_start", "session_peer_conflict", "session_reattach", "session_idle_hint", "session_alive_query", "session_alive_query_result",
+  "session_agent_counts", "subagent_node", "subagent_transcript_request", "subagent_transcript_response",
+  "subagent_control_request", "subagent_control_response", "background_command_stop_request", "background_command_stop_response",
+  "auth_status_request", "auth_status_response",
+  "auth_flow_start_request", "auth_flow_start_response", "auth_flow_event",
+  "auth_flow_submit_request", "auth_flow_submit_response",
+  "auth_flow_cancel_request", "auth_flow_cancel_response",
+  "auth_mcp_logout_request", "auth_mcp_logout_response",
+  "question_dismiss", "error", "task_notification", "tailii_bot_request", "tailii_bot_result",
+  "session_start", "session_kill", "session_title_set", "session_title_set_result",
+  "codex_thread_title_set", "codex_thread_title_set_result",
+  "conversation_delete_prepare", "conversation_delete_prepare_result",
+  "conversation_delete", "conversation_delete_result",
+  "session_peer_conflict", "session_reattach", "session_idle_hint", "session_alive_query", "session_alive_query_result",
   "browse_request", "browse_response", "claude_model_list_request", "claude_model_list_response",
   "codex_model_list_request", "codex_model_list_response", "agy_draft_models_request", "agy_draft_models_response",
   "history_page_request", "history_page_response", "chat_output", "chat_stream_alias", "tool_activity",
@@ -133,6 +144,45 @@ function isPendingKind(value: unknown): boolean {
   return value === "approval" || value === "question";
 }
 
+function isAuthProviderStatus(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (value.provider === "claude" || value.provider === "codex" || value.provider === "agy")
+    && typeof value.available === "boolean"
+    && typeof value.loggedIn === "boolean"
+    && optionalText(value, "account", "method", "plan", "expiresAt", "error");
+}
+
+function isAuthMcpServerInfo(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (value.host === "claude" || value.host === "codex")
+    && typeof value.name === "string"
+    && (value.status === "connected" || value.status === "needs_auth" || value.status === "pending_approval" || value.status === "failed" || value.status === "unsupported" || value.status === "unknown")
+    && typeof value.canLogin === "boolean"
+    && optionalText(value, "transport", "url", "detail");
+}
+
+function isAuthFlowTarget(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  if (value.kind === "provider") {
+    return (value.provider === "claude" || value.provider === "codex" || value.provider === "agy")
+      && (value.mode === undefined || value.mode === "claudeai" || value.mode === "console");
+  }
+  if (value.kind === "mcp") {
+    return (value.host === "claude" || value.host === "codex") && typeof value.serverName === "string";
+  }
+  return false;
+}
+
+function isAuthFlowSnapshot(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return typeof value.flowId === "string"
+    && (value.seq === undefined || (typeof value.seq === "number" && Number.isInteger(value.seq) && value.seq >= 0))
+    && isAuthFlowTarget(value.target)
+    && (value.phase === "starting" || value.phase === "awaiting_user" || value.phase === "verifying" || value.phase === "succeeded" || value.phase === "failed" || value.phase === "cancelled")
+    && (value.inputKind === "device_code" || value.inputKind === "code" || value.inputKind === "callback_url" || value.inputKind === "none")
+    && optionalText(value, "authUrl", "userCode", "message", "error");
+}
+
 function nonnegativeInteger(value: unknown): boolean {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
@@ -180,6 +230,17 @@ function wireMessage(value: unknown): value is ControlMessage {
       return hasText(value, "id") && allRecords(value.models, "modelId", "name") && optionalText(value, "currentModelId", "error");
     case "session_alive_query_result":
       return hasText(value, "id", "name") && (value.alive === undefined || typeof value.alive === "boolean");
+    case "session_title_set_result":
+    case "codex_thread_title_set_result":
+      return hasText(value, "id") && typeof value.ok === "boolean"
+        && (value.error === undefined || value.error === null || typeof value.error === "string");
+    case "conversation_delete_prepare_result":
+      return hasText(value, "id") && typeof value.ok === "boolean"
+        && (value.archiveDeleteToken === undefined || value.archiveDeleteToken === null || typeof value.archiveDeleteToken === "string")
+        && (value.error === undefined || value.error === null || typeof value.error === "string");
+    case "conversation_delete_result":
+      return hasText(value, "id") && typeof value.ok === "boolean"
+        && (value.error === undefined || value.error === null || typeof value.error === "string");
     case "session_peer_conflict":
       return hasText(value, "id", "conversationId", "holder") && optionalText(value, "reason");
     case "history_page_response":
@@ -246,6 +307,51 @@ function wireMessage(value: unknown): value is ControlMessage {
       return hasText(value, "session") && typeof value.alive === "boolean";
     case "session_agent_counts":
       return allRecords(value.items, "session");
+    case "subagent_node":
+      return hasText(value, "nodeId", "toolUseId", "agentType", "label")
+        && typeof value.depth === "number" && Number.isFinite(value.depth)
+        && typeof value.ts === "number" && Number.isFinite(value.ts)
+        && (value.status === "running" || value.status === "completed" || value.status === "error")
+        && (value.kind === undefined || value.kind === "command" || value.kind === "codex_exec")
+        && (value.parentNodeId === undefined || value.parentNodeId === null || typeof value.parentNodeId === "string")
+        && (value.currentActivity === undefined || value.currentActivity === null || typeof value.currentActivity === "string")
+        && (value.model === undefined || value.model === null || typeof value.model === "string")
+        && (value.effort === undefined || value.effort === null || typeof value.effort === "string")
+        && (value.command === undefined || typeof value.command === "string")
+        && (value.exitCode === undefined || typeof value.exitCode === "number")
+        && (value.startTs === undefined || typeof value.startTs === "number");
+    case "subagent_transcript_response":
+      return hasText(value, "id", "nodeId") && Array.isArray(value.entries)
+        && value.entries.every(entry => isRecord(entry)
+          && (entry.role === "assistant" || entry.role === "user" || entry.role === "tool")
+          && typeof entry.text === "string"
+          && (entry.ts === undefined || typeof entry.ts === "number")
+          && (entry.kind === undefined || entry.kind === "tool_use" || entry.kind === "tool_result")
+          && (entry.toolUseId === undefined || typeof entry.toolUseId === "string"))
+        && nonnegativeInteger(value.omitted);
+    case "subagent_control_response":
+      return hasText(value, "id")
+        && (value.status === "ok" || value.status === "not_running" || value.status === "unsupported" || value.status === "failed")
+        && (value.error === undefined || value.error === null || typeof value.error === "string");
+    case "background_command_stop_response":
+      return hasText(value, "id", "nodeId")
+        && (value.status === "stopped" || value.status === "not_running" || value.status === "not_found" || value.status === "failed")
+        && (value.error === undefined || value.error === null || typeof value.error === "string");
+    case "auth_status_response":
+      return hasText(value, "id", "fetchedAt")
+        && Array.isArray(value.providers) && value.providers.every(isAuthProviderStatus)
+        && Array.isArray(value.mcpServers) && value.mcpServers.every(isAuthMcpServerInfo)
+        && (value.mcpErrors === undefined || isRecord(value.mcpErrors))
+        && (value.activeFlow === undefined || isAuthFlowSnapshot(value.activeFlow));
+    case "auth_flow_start_response":
+      return hasText(value, "id") && typeof value.ok === "boolean"
+        && (value.flow === undefined || isAuthFlowSnapshot(value.flow));
+    case "auth_flow_event":
+      return isAuthFlowSnapshot(value.flow);
+    case "auth_flow_submit_response":
+    case "auth_flow_cancel_response":
+    case "auth_mcp_logout_response":
+      return hasText(value, "id") && typeof value.ok === "boolean";
     case "tailii_bot_result":
       return hasText(value, "requestId") && typeof value.ok === "boolean"
         && (value.notices === undefined || allRecords(value.notices, "botId", "kind", "title", "body"));

@@ -4,7 +4,7 @@ import { defaultSessionFilters, writeStored, type BrowserStorage, type SessionFi
 export type SavedFilterTab = { id: string; label: string; filters: SessionFilterState };
 type FilterTabStoreOptions = { defaultPresets?: boolean };
 
-const filterKeys = ["live", "turn", "unread", "worktree", "claude", "codex", "api"] as const;
+const filterKeys = ["live", "turn", "unread", "worktree", "claude", "codex", "agy", "api"] as const;
 export const sessionFilterNames: Record<SessionFilterKey, string> = {
   get live() { return t("稼働中", "Active"); },
   get turn() { return t("要対応", "Needs attention"); },
@@ -12,6 +12,7 @@ export const sessionFilterNames: Record<SessionFilterKey, string> = {
   get worktree() { return t("ワークツリー", "Worktree"); },
   claude: "Claude",
   codex: "Codex",
+  agy: "Antigravity",
   get api() { return t("API経由", "Via API"); },
 };
 
@@ -58,7 +59,7 @@ export function filterFolderName(path: string): string {
 export function suggestFilterTabName(filters: SessionFilterState): string {
   const parts: string[] = [];
   if (filters.cwdScope) parts.push(filterFolderName(filters.cwdScope));
-  for (const key of ["turn", "live", "unread", "worktree", "claude", "codex", "api"] as const) {
+  for (const key of ["turn", "live", "unread", "worktree", "claude", "codex", "agy", "api"] as const) {
     if (filters[key] === "only") parts.push(sessionFilterNames[key]);
     if (filters[key] === "exclude") parts.push(t(`${sessionFilterNames[key]}を除外`, `Exclude ${sessionFilterNames[key]}`));
   }

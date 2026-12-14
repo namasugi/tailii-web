@@ -3,7 +3,7 @@ import { For, Portal, Show } from "@solidjs/web";
 import { t } from "../i18n/locale";
 import { formatMediaTime, type MediaPlayerStore } from "../stores/mediaPlayerStore";
 import { ApiIcon } from "./ApiIcon";
-import { topSheetElement } from "./Sheet";
+import { registerTopLayerDialog, topSheetElement, unregisterTopLayerDialog } from "./Sheet";
 import { UiIcon, WaveMeter } from "./UiIcon";
 import "./mediaPlayer.css";
 
@@ -116,7 +116,10 @@ export function MediaPlayerOverlay(props: MediaPlayerOverlayProps) {
     if (!el || !el.isConnected) return;
     if (expanded) {
       if (!el.open) el.showModal();
+      registerTopLayerDialog(el);
+      return () => unregisterTopLayerDialog(el);
     } else if (el.open) {
+      unregisterTopLayerDialog(el);
       el.close();
     }
   });

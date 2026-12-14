@@ -416,6 +416,15 @@ export type ControlMessage =
   | { type: "session_list_request"; v: number; id: string; limit?: number; cursor?: string; webAttachId?: string }
   | { type: "session_list_response"; v: number; id: string; sessions: SessionInfo[]; nextCursor?: string; adoptedName?: string; worktreePath?: string; worktreeRemoved?: boolean; worktreeDirty?: boolean; worktreeUncommittedCount?: number; worktreeUnmergedCommitCount?: number }
   | { type: "session_start"; v: number; id: string; cwd: string; name: string; title?: string; agentType?: SessionInfo["agent"]; model?: string; codexModel?: string; agyMode?: string; agyEffort?: string; deferSubscribe?: boolean; resumeSessionId?: string; peerCheck?: boolean; executionRoute?: "api"; apiAgent?: import("./apiAgentWire").ApiAgentConfig }
+  | { type: "session_kill"; v: number; id: string; name: string }
+  | { type: "session_title_set"; v: number; id: string; session: string; title: string }
+  | { type: "session_title_set_result"; v: number; id: string; ok: boolean; error: string | null }
+  | { type: "codex_thread_title_set"; v: number; id: string; threadId: string; title: string }
+  | { type: "codex_thread_title_set_result"; v: number; id: string; ok: boolean; error: string | null }
+  | { type: "conversation_delete_prepare"; v: number; id: string; sessionId: string; agent: "codex" }
+  | { type: "conversation_delete_prepare_result"; v: number; id: string; ok: boolean; archiveDeleteToken?: string; error?: string }
+  | { type: "conversation_delete"; v: number; id: string; sessionId: string; agent: "claude" | "codex"; archiveDeleteToken?: string }
+  | { type: "conversation_delete_result"; v: number; id: string; ok: boolean; archiveDeleteAborted?: boolean; error: string | null; worktreePath?: string; worktreeRemoved?: boolean; worktreeDirty?: boolean; worktreeUncommittedCount?: number; worktreeUnmergedCommitCount?: number }
   | { type: "session_peer_conflict"; v: number; id: string; conversationId: string; holder: string; reason?: string }
   | { type: "session_reattach"; v: number; id: string; name: string; newerThanMs?: number; webAgent?: SessionInfo["agent"]; webConversationId?: string; webExecutionRoute?: "api" }
   | { type: "session_idle_hint"; v: number; id: string; name: string }
@@ -435,9 +444,9 @@ export type ControlMessage =
   | { type: "chat_stream_alias"; v: number; streamId: string; aliasStreamIds: string[] }
   | { type: "tool_activity"; v: number; activity: ChatTool }
   | { type: "chat_send"; v: number; id: string; session: string; clientMessageId: string; text: string;
-      expectedConversationId?: string; expectedExecutionRoute?: "api" | "terminal" }
+      expectedConversationId?: string; expectedExecutionRoute?: "api" | "terminal"; background?: boolean; explicitRetry?: boolean }
   | { type: "chat_send_result"; v: number; id: string; status: "accepted" | "duplicate" | "failed"; error?: string }
-  | ({ type: "codex_turn_start"; v: number; id: string; session: string; clientUserMessageId: string; text: string }
+  | ({ type: "codex_turn_start"; v: number; id: string; session: string; clientUserMessageId: string; text: string; explicitRetry?: boolean }
       & import("./sessionSettingsWire").CodexTurnSettings)
   | { type: "codex_turn_start_result"; v: number; id: string; status: "started" | "duplicate" | "failed"; error?: string }
   | { type: "agy_turn_start"; v: number; id: string; session: string; clientUserMessageId: string; text: string;
@@ -489,9 +498,130 @@ export type ControlMessage =
   | { type: "session_search_request"; v: number; id: string; query: string; limit?: number; agents?: ("claude" | "codex")[]; cwd?: string; executionRoute?: "api" | "terminal" }
   | { type: "session_search_response"; v: number; id: string; results: SessionSearchResult[]; complete?: boolean; supportsFilters?: boolean; supportsExecutionRouteFilter?: boolean }
   | { type: "session_agent_counts"; v: number; items: { session: string; running: number }[]; replace?: boolean }
+  | ({ type: "subagent_node"; v: number } & SubagentNode)
+  | { type: "subagent_transcript_request"; v: number; id: string; nodeId: string; before?: number; session?: string }
+  | { type: "subagent_transcript_response"; v: number; id: string; nodeId: string; entries: SubagentTranscriptEntry[]; omitted: number }
+  | { type: "subagent_control_request"; v: number; id: string; action: SubagentControlAction; nodeId?: string; text?: string; session?: string }
+  | { type: "subagent_control_response"; v: number; id: string; status: SubagentControlStatus; error?: string }
+  | { type: "background_command_stop_request"; v: number; id: string; nodeId: string; session?: string }
+  | { type: "background_command_stop_response"; v: number; id: string; nodeId: string; status: BackgroundCommandStopStatus; error?: string }
+  | { type: "auth_status_request"; v: number; id: string; includeMcp?: boolean }
+  | {
+      type: "auth_status_response";
+      v: number;
+      id: string;
+      providers: AuthProviderStatus[];
+      mcpServers: AuthMcpServerInfo[];
+      mcpErrors?: Partial<Record<AuthMcpHost, string>>;
+      activeFlow?: AuthFlowSnapshot;
+      fetchedAt: string;
+    }
+  | { type: "auth_flow_start_request"; v: number; id: string; target: AuthFlowTarget }
+  | { type: "auth_flow_start_response"; v: number; id: string; ok: boolean; flow?: AuthFlowSnapshot; error?: string }
+  | { type: "auth_flow_event"; v: number; flow: AuthFlowSnapshot }
+  | { type: "auth_flow_submit_request"; v: number; id: string; flowId: string; input: string }
+  | { type: "auth_flow_submit_response"; v: number; id: string; ok: boolean; error?: string }
+  | { type: "auth_flow_cancel_request"; v: number; id: string; flowId: string }
+  | { type: "auth_flow_cancel_response"; v: number; id: string; ok: boolean; error?: string }
+  | { type: "auth_mcp_logout_request"; v: number; id: string; host: AuthMcpHost; serverName: string }
+  | { type: "auth_mcp_logout_response"; v: number; id: string; ok: boolean; error?: string }
   | { type: "question_dismiss"; v: number; id: string }
   | { type: "error"; v: number; id?: string; code: string; message: string }
   | ({ type: "task_notification"; v: number } & TaskNotification);
+
+export type SubagentNodeStatus = "running" | "completed" | "error";
+export type SubagentNodeKind = "command" | "codex_exec";
+
+export interface SubagentNode {
+  nodeId: string;
+  toolUseId: string;
+  parentNodeId?: string | null;
+  agentType: string;
+  label: string;
+  depth: number;
+  status: SubagentNodeStatus;
+  currentActivity?: string | null;
+  ts: number;
+  kind?: SubagentNodeKind;
+  model?: string | null;
+  effort?: string | null;
+  command?: string;
+  exitCode?: number;
+  startTs?: number;
+}
+
+export type SubagentTranscriptRole = "assistant" | "user" | "tool";
+export type SubagentTranscriptKind = "tool_use" | "tool_result";
+
+export interface SubagentTranscriptEntry {
+  role: SubagentTranscriptRole;
+  text: string;
+  ts?: number;
+  kind?: SubagentTranscriptKind;
+  toolUseId?: string;
+}
+
+export type SubagentControlAction = "stop_all" | "stop" | "message";
+export type SubagentControlStatus = "ok" | "not_running" | "unsupported" | "failed";
+export type BackgroundCommandStopStatus = "stopped" | "not_running" | "not_found" | "failed";
+
+export type AuthProviderId = "claude" | "codex" | "agy";
+export type AuthMcpHost = "claude" | "codex";
+
+export interface AuthProviderStatus {
+  provider: AuthProviderId;
+  available: boolean;
+  loggedIn: boolean;
+  account?: string;
+  method?: string;
+  plan?: string;
+  expiresAt?: string;
+  error?: string;
+}
+
+export type AuthMcpStatus =
+  | "connected"
+  | "needs_auth"
+  | "unsupported"
+  | "failed"
+  | "pending_approval"
+  | "unknown";
+
+export interface AuthMcpServerInfo {
+  host: AuthMcpHost;
+  name: string;
+  status: AuthMcpStatus;
+  canLogin: boolean;
+  transport?: string;
+  url?: string;
+  detail?: string;
+}
+
+export type AuthFlowTarget =
+  | { kind: "provider"; provider: AuthProviderId; mode?: "claudeai" | "console" }
+  | { kind: "mcp"; host: AuthMcpHost; serverName: string };
+
+export type AuthFlowPhase =
+  | "starting"
+  | "awaiting_user"
+  | "verifying"
+  | "succeeded"
+  | "failed"
+  | "cancelled";
+
+export type AuthFlowInputKind = "none" | "device_code" | "code" | "callback_url";
+
+export interface AuthFlowSnapshot {
+  flowId: string;
+  seq?: number;
+  target: AuthFlowTarget;
+  phase: AuthFlowPhase;
+  inputKind: AuthFlowInputKind;
+  authUrl?: string;
+  userCode?: string;
+  message?: string;
+  error?: string;
+}
 
 export type ControlMessageType = ControlMessage["type"];
 export type MessageOf<T extends ControlMessageType> = Extract<ControlMessage, { type: T }>;

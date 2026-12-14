@@ -6,6 +6,7 @@ import { apiAgentBudgetLimits, apiAgentEfforts, apiAgentModes, validApiAgentConf
   type ApiAgentBudget, type ApiAgentConfig, type ApiAgentKeySource } from "../protocol/apiAgentWire";
 import { effortTitle } from "../stores/sessionSettingsStore";
 import { ApiIcon } from "./ApiIcon";
+import { CustomSelect } from "./CustomSelect";
 import "./apiAgent.css";
 
 const budgets: ReadonlyArray<{ key: keyof ApiAgentBudget; readonly label: string; step: string }> = [
@@ -84,26 +85,29 @@ export function ApiAgentConfigFields(props: {
       </label>
       <Show when={modelInvalid()}><p class="error-message api-agent-field-error" id={modelErrorId}>{t("モデル ID を確認してください。", "Check the model ID.")}</p></Show>
       <div class="api-agent-grid">
-        <label class="api-agent-field">
+        <div class="api-agent-field">
           <span><ApiIcon name="shield" size={15} />{t("権限・モード", "Permission mode")}</span>
-          <span class="api-agent-select">
-            <select value={props.value.permissionMode} disabled={props.permissionLocked}
-              onChange={event => update({ permissionMode: event.currentTarget.value as ApiAgentConfig["permissionMode"] })}>
-              <For each={apiAgentModes}>{([mode, label]) => <option value={mode}>{apiAgentModeLabel(mode, label)}</option>}</For>
-            </select>
-            <ApiIcon name={props.permissionLocked ? "lock" : "chevron-down"} size={14} />
-          </span>
-        </label>
-        <label class="api-agent-field">
+          <CustomSelect
+            value={props.value.permissionMode}
+            disabled={props.disabled || props.permissionLocked}
+            ariaLabel={t("権限・モード", "Permission mode")}
+            options={apiAgentModes.map(([mode, label]) => ({ value: mode, label: apiAgentModeLabel(mode, label) }))}
+            onChange={value => update({ permissionMode: value as ApiAgentConfig["permissionMode"] })}
+          />
+        </div>
+        <div class="api-agent-field">
           <span><ApiIcon name="brain" size={15} />{t("考える深さ", "Reasoning effort")}</span>
-          <span class="api-agent-select">
-            <select value={props.value.effort ?? ""} onChange={event => update({ effort: (event.currentTarget.value || undefined) as ApiAgentConfig["effort"] })}>
-              <option value="">{t("モデルの既定", "Model default")}</option>
-              <For each={apiAgentEfforts}>{effort => <option value={effort}>{effortTitle(effort)}</option>}</For>
-            </select>
-            <ApiIcon name="chevron-down" size={14} />
-          </span>
-        </label>
+          <CustomSelect
+            value={props.value.effort ?? ""}
+            disabled={props.disabled}
+            ariaLabel={t("考える深さ", "Reasoning effort")}
+            options={[
+              { value: "", label: t("モデルの既定", "Model default") },
+              ...apiAgentEfforts.map(effort => ({ value: effort, label: effortTitle(effort) })),
+            ]}
+            onChange={value => update({ effort: (value || undefined) as ApiAgentConfig["effort"] })}
+          />
+        </div>
       </div>
       <div class="api-agent-details">
         <button class="api-agent-details-toggle" type="button" aria-expanded={expanded() ? "true" : "false"} aria-controls={detailsId}
@@ -148,18 +152,21 @@ export function ApiAgentConfigFields(props: {
                   <p class="error-message" id={budgetErrorId} role="status">{t("送信・会話の予算は初回概算以上にしてください。", "Turn and chat budgets must meet the initial estimate.")}</p>
                 </Show>
               </fieldset>
-              <label class="api-agent-field">
+              <div class="api-agent-field">
                 <span>{t("ホストでのキー取得元", "Host key source")}</span>
-                <span class="api-agent-select">
-                  <select value={source()} onChange={event => selectSource(event.currentTarget.value as Parameters<typeof selectSource>[0])}>
-                    <Show when={props.preserveKeySource}><option value="preserve">{keySourceLabels.preserve}</option></Show>
-                    <option value="automatic">{keySourceLabels.automatic}</option>
-                    <option value="file">{keySourceLabels.file}</option>
-                    <option value="environment">{keySourceLabels.environment}</option>
-                  </select>
-                  <ApiIcon name="chevron-down" size={14} />
-                </span>
-              </label>
+                <CustomSelect
+                  value={source()}
+                  disabled={props.disabled}
+                  ariaLabel={t("ホストでのキー取得元", "Host key source")}
+                  options={[
+                    ...(props.preserveKeySource ? [{ value: "preserve", label: keySourceLabels.preserve }] : []),
+                    { value: "automatic", label: keySourceLabels.automatic },
+                    { value: "file", label: keySourceLabels.file },
+                    { value: "environment", label: keySourceLabels.environment },
+                  ]}
+                  onChange={value => selectSource(value as Parameters<typeof selectSource>[0])}
+                />
+              </div>
               <Show when={source() === "file"}>
                 <label class="api-agent-field"><span>{t("ホスト上のファイルパス", "Host file path")}</span>
                   <input type="text" class="mono" value={filePath()} placeholder={t("~/… または /…", "~/… or /…")}

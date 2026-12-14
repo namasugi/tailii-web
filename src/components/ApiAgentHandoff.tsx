@@ -59,7 +59,7 @@ export function ApiAgentHandoff(props: ApiAgentHandoffProps) {
         if (current) setEstimateError(error instanceof Error ? error.message : t("会話の状態を確認できませんでした。", "Could not check conversation state."));
       }).finally(() => { if (current) setLoading(false); });
     }, 250);
-    onCleanup(() => { current = false; clearTimeout(timer); });
+    return () => { current = false; clearTimeout(timer); };
   });
 
   const estimateBlocked = () => !returning && estimate()?.blocked;

@@ -16,6 +16,7 @@ import "./settingsSheet.css";
 
 export interface SettingsSheetProps {
   audio: AudioStore;
+  onOpenAuth?: () => void;
 }
 
 const PREVIEW_SFX: readonly SfxId[] = [
@@ -151,6 +152,30 @@ export function SettingsSheet(props: SettingsSheetProps) {
       </header>
 
       <div class="settings-sections">
+        <Show when={props.onOpenAuth}>
+          {(openAuth) => (
+            <section class="settings-section" aria-labelledby="settings-auth-heading">
+              <div class="settings-section-head">
+                <h3 id="settings-auth-heading">
+                  <span class="mono settings-index" aria-hidden="true">00</span>
+                  {t("アカウント・MCP 認証", "Account & MCP Auth")}
+                </h3>
+                <span class="settings-badge mono">OAUTH</span>
+              </div>
+              <button
+                type="button"
+                class="settings-auth-entry"
+                onClick={() => openAuth()()}
+              >
+                <span class="settings-auth-kanji" aria-hidden="true">鍵</span>
+                <span class="settings-auth-entry-copy">
+                  <strong>CLAUDE / CODEX / AGY / MCP</strong>
+                </span>
+                <ApiIcon name="arrow-up-right" size={17} />
+              </button>
+            </section>
+          )}
+        </Show>
         <section class="settings-section" aria-labelledby="settings-lang-heading">
           <div class="settings-section-head">
             <h3 id="settings-lang-heading">

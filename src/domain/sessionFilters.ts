@@ -3,13 +3,13 @@ import { apiAgentError, apiAgentProgressDisplay } from "./apiAgent";
 import { paneSnippet, stripTerminalControls } from "./panePreview";
 
 export type TriFilterState = "off" | "only" | "exclude";
-export type SessionFilterKey = "live" | "turn" | "unread" | "worktree" | "claude" | "codex" | "api";
+export type SessionFilterKey = "live" | "turn" | "unread" | "worktree" | "claude" | "codex" | "agy" | "api";
 export type SessionFilterState = Record<SessionFilterKey, TriFilterState> & { cwdScope: string | null; query: string };
 export type SessionRecovery = "reconnecting" | "stale" | "syncing";
 
 export const defaultSessionFilters: SessionFilterState = {
   live: "off", turn: "off", unread: "off", worktree: "off",
-  claude: "off", codex: "off", api: "off", cwdScope: null, query: "",
+  claude: "off", codex: "off", agy: "off", api: "off", cwdScope: null, query: "",
 };
 
 export function cycleTriFilter(state: TriFilterState): TriFilterState {
@@ -290,8 +290,8 @@ export function matchesSessionFilter(
   unreadSet?: ReadonlySet<string>,
   openKey?: string,
 ): boolean {
-  const provider = item.agent === "agy" ? "off" : filters[item.agent];
-  const providerOnly = filters.claude === "only" || filters.codex === "only";
+  const provider = filters[item.agent];
+  const providerOnly = filters.claude === "only" || filters.codex === "only" || filters.agy === "only";
   const query = filters.query.trim().toLowerCase();
   return (providerOnly ? provider === "only" : provider !== "exclude")
     && matchesState(filters.api, item.api)

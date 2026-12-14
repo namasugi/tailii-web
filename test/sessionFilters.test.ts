@@ -23,6 +23,10 @@ describe("会話一覧の絞り込み", () => {
     expect(cycleTriFilter(cycleTriFilter(cycleTriFilter("off")))).toBe("off");
     expect(filterSessions(items, { ...defaultSessionFilters, claude: "only", codex: "only" })
       .map(item => item.sessionId)).toEqual(["b", "a", "child"]);
+    expect(filterSessions(items, { ...defaultSessionFilters, agy: "only" })
+      .map(item => item.sessionId)).toEqual(["c"]);
+    expect(filterSessions(items, { ...defaultSessionFilters, agy: "exclude" })
+      .map(item => item.sessionId)).toEqual(["b", "a", "child"]);
     expect(filterSessions(items, { ...defaultSessionFilters, claude: "exclude" })
       .map(item => item.sessionId)).toEqual(["c", "b"]);
     expect(filterSessions(items, {

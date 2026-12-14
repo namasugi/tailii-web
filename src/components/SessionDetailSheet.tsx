@@ -8,6 +8,7 @@ import {
   type PendingChatAttachment,
 } from "../domain/chatAttachments";
 import type { ChatReviewReceipt, ChatRow } from "../domain/chatTimeline";
+import { filterFolderName } from "../domain/filterTabs";
 import { stripTerminalControls } from "../domain/panePreview";
 import { reviewReasonLabel } from "../domain/reviewCards";
 import type { SessionListItem } from "../domain/sessionFilters";
@@ -21,6 +22,7 @@ import { classifyFileName } from "../stores/fileBrowserStore";
 import { basenameFromPath, decodeBase64ImageUrl, type ImageGalleryItem } from "../stores/imagePreviewStore";
 import { ApiAgentConfigFields } from "./ApiAgentConfigFields";
 import { ApiIcon } from "./ApiIcon";
+import { MarkdownContent } from "./MarkdownContent";
 import { ReviewAutoSwitch } from "./ReviewAutoSwitch";
 import { SessionAgentMark, agentLabel, sessionSpine, sessionStatus } from "./SessionListSection";
 import { recoveryLabels, sessionRecoveryText } from "./sessionRecovery";
@@ -28,6 +30,8 @@ import { ApiAgentSessionSettings, SessionSettings } from "./SessionSettings";
 import { createSessionLiveDisplay, SessionLiveView } from "./SessionLiveView";
 import { isTopSheet, Sheet } from "./Sheet";
 import { UiIcon } from "./UiIcon";
+import { WorkflowProgressBar } from "./WorkflowProgressBar";
+import { WorkflowProgressSheet } from "./WorkflowProgressSheet";
 import "./sessionChat.css";
 
 const ReviewDeckSheet = lazy(() => import("./ReviewDeckSheet"), { export: "ReviewDeckSheet" });
@@ -60,7 +64,15 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
   const [showReview, setShowReview] = createSignal(false);
   const [showResume, setShowResume] = createSignal(false);
   const [showHandoff, setShowHandoff] = createSignal(false);
+  const [showControls, setShowControls] = createSignal(false);
+  const [showWorkflow, setShowWorkflow] = createSignal(false);
+  const [confirmKill, setConfirmKill] = createSignal(false);
+  const [killing, setKilling] = createSignal(false);
+  const [confirmDelete, setConfirmDelete] = createSignal(false);
+  const [deleting, setDeleting] = createSignal(false);
+  const [controlError, setControlError] = createSignal<string>();
   let handoffTrigger: HTMLButtonElement | undefined;
+  let controlsTrigger: HTMLButtonElement | undefined;
   let attachWrap: HTMLDivElement | undefined;
   let photoInput!: HTMLInputElement;
   let fileInput!: HTMLInputElement;
@@ -100,6 +112,22 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
     || chat.approvals().length > 0 || !!chat.question() || chat.apiConfiguring() || !!chat.apiAction()
     || (props.item.api && chat.link() !== "stopped"
       && (!chat.apiStatusFresh() || chat.apiStatus()?.state !== "idle" || (chat.apiStatus()?.queued ?? 0) > 0));
+  const controlsIndicator = (): "caution" | "plan" | undefined => {
+    if (props.item.agent === "codex") {
+      const snapshot = chat.settings.confirmed();
+      if (snapshot?.state === "confirmed" && !snapshot.profileKind && snapshot.sandboxType === "dangerFullAccess"
+        && (chat.settings.sandboxLocked() || !chat.settings.codex().sandbox)) {
+        return "caution";
+      }
+      if (chat.settings.codex().collaborationMode === "plan") return "plan";
+    } else if (chat.settings.remoteMode() === "plan") {
+      return "plan";
+    }
+    return undefined;
+  };
+  const showAgentSettingsSection = () => props.item.api
+    ? Boolean(chat.apiStatus())
+    : (chat.settings.supported() || handoffAvailable());
   const awaitingUser = () => ready() && !props.item.recovery && (!!props.pending || chat.approvals().length > 0 || !!chat.question());
   const terminalText = createMemo(() => {
     if (props.item.api) return "";
@@ -347,20 +375,6 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
     }
   }
 
-  function renderMessageText(text: string) {
-    if (!text.includes("http://") && !text.includes("https://")) return text;
-    const parts = text.split(/(https?:\/\/[^\s<>()]+[^\s<>().,;:'"!?])/g);
-    return (
-      <For each={parts}>{part => (
-        /^https?:\/\//.test(part) ? (
-          <button type="button" class="chat-inline-link" onClick={() => props.onOpenWebPreview?.(part, "url")}>
-            {part}
-          </button>
-        ) : part
-      )}</For>
-    );
-  }
-
   async function send(): Promise<void> {
     if (submitting) return;
     const raw = draft().trim();
@@ -420,44 +434,79 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
   // 会話本体の履歴は、一覧から開いた時点で登録している。
   return (
     <>
-    <Sheet class={`session-detail chat-sheet state-${sessionSpine(props.item)}${awaitingUser() ? " chat-awaiting-user" : ""}`} title={t("会話", "Session")} onClose={props.onClose} swipeToDismiss skipHistory actions={
-      <button type="button" class="action-button chat-pin" aria-pressed={props.item.pinned ? "true" : "false"}
-        aria-label={pinLabel()} title={pinLabel()} onClick={() => {
-          const pinned = props.store.togglePin(props.item);
-          props.onAudioSfx?.(pinned ? "pin" : "tap");
-        }}>
-        <span class="chat-icon chat-pin-icon" aria-hidden="true" />
-      </button>
-    }>
-      <div class="chat-heading">
-        <div class="chat-identity">
-          <SessionAgentMark agent={props.item.agent} /><span>{agentLabel(props.item.agent)}</span>
-          <Show when={props.item.api}><span class="chat-api-route"><ApiIcon name="terminal-2" size={15} />{t("API 作業", "API Run")}</span></Show>
-          <span class="chat-state" role="status">{!showsLivePanel() || props.store.demo() ? state() : ""}</span>
-        </div>
-        <h3>{props.item.title}</h3>
-        <Show when={props.item.cwd}><p class="mono chat-cwd" title={props.item.cwd}>{props.item.cwd}</p></Show>
-        <div class="chat-workspace-tools" role="toolbar" aria-label={t("作業ツール", "Workspace tools")}>
-          <Show when={props.item.cwd && props.onOpenFile}>
-            <button type="button" class="action-button chat-tool-pill" onClick={() => props.onOpenFile?.(props.item.cwd)}>
-              <ApiIcon name="folder" size={14} /><span>{t("ファイル", "Files")}</span>
+    <Sheet
+      class={`session-detail chat-sheet state-${sessionSpine(props.item)}${awaitingUser() ? " chat-awaiting-user" : ""}`}
+      title={props.item.title}
+      onClose={props.onClose}
+      swipeToDismiss
+      skipHistory
+      headerClass="sheet-header chat-topbar"
+      header={(dismiss) => (
+        <>
+          <button
+            type="button"
+            class="chat-topbar-identity"
+            aria-haspopup="dialog"
+            aria-label={t(`${props.item.title}、会話メニューを開く`, `${props.item.title}, open session menu`)}
+            onClick={() => {
+              props.onAudioSfx?.("sheetOpen");
+              setConfirmKill(false);
+              setConfirmDelete(false);
+              setControlError(undefined);
+              setShowControls(true);
+            }}
+          >
+            <h2 class="chat-topbar-title">{props.item.title}</h2>
+            <span class="chat-topbar-meta">
+              <SessionAgentMark agent={props.item.agent} />
+              <Show when={props.item.api}><span class="chat-topbar-api">API</span></Show>
+              <Show when={props.item.cwd}>
+                <span class="chat-topbar-cwd mono">{filterFolderName(props.item.cwd)}</span>
+              </Show>
+              <Show when={!showsLivePanel() || props.store.demo()}>
+                <span class="chat-topbar-state" role="status">· {state()}</span>
+              </Show>
+            </span>
+          </button>
+          <div class="chat-topbar-actions">
+            <button type="button" class="action-button chat-pin" aria-pressed={props.item.pinned ? "true" : "false"}
+              aria-label={pinLabel()} title={pinLabel()} onClick={() => {
+                const pinned = props.store.togglePin(props.item);
+                props.onAudioSfx?.(pinned ? "pin" : "tap");
+              }}>
+              <span class="chat-icon chat-pin-icon" aria-hidden="true" />
             </button>
-          </Show>
-          <Show when={props.item.cwd && props.onOpenDiff}>
-            <button type="button" class="action-button chat-tool-pill" onClick={() => props.onOpenDiff?.(props.item.cwd)}>
-              <UiIcon name="branch" size={14} /><span>{t("差分", "Diff")}</span>
+            <button ref={controlsTrigger} type="button" class="icon-button chat-controls-trigger" aria-haspopup="dialog"
+              data-indicator={controlsIndicator()}
+              aria-label={t("会話ツール・設定", "Session tools & settings")}
+              title={t("会話ツール・設定", "Session tools & settings")}
+              onClick={() => {
+                props.onAudioSfx?.("sheetOpen");
+                setConfirmKill(false);
+                setConfirmDelete(false);
+                setControlError(undefined);
+                setShowControls(true);
+              }}>
+              <ApiIcon name="adjustments-horizontal" size={20} />
+              <Show when={controlsIndicator()}>
+                {tone => <span class="chat-controls-dot" data-tone={tone()} aria-hidden="true" />}
+              </Show>
             </button>
-          </Show>
-          <Show when={props.onOpenWebPreview}>
-            <button type="button" class="action-button chat-tool-pill" onClick={() => props.onOpenWebPreview?.("", "url")}>
-              <UiIcon name="globe" size={14} /><span>Web</span>
+            <button type="button" class="icon-button" aria-label={t("閉じる", "Close")} title={t("閉じる", "Close")}
+              autofocus onClick={() => dismiss()}>
+              <ApiIcon name="x" size={19} />
             </button>
-          </Show>
-        </div>
-        <Show when={props.item.api} fallback={<SessionSettings item={props.item} store={props.store} />}>
-          <ApiAgentSessionSettings chat={chat} ready={ready()} />
-        </Show>
-      </div>
+          </div>
+        </>
+      )}
+    >
+      <WorkflowProgressBar
+        workflow={chat.workflow}
+        onOpen={() => {
+          props.onAudioSfx?.("sheetOpen");
+          setShowWorkflow(true);
+        }}
+      />
       <ol class="chat-tape" ref={tape} aria-label={t("会話ログ", "Conversation log")} onScroll={() => {
         follow = tape.scrollHeight - tape.clientHeight - tape.scrollTop < 48;
       }}>
@@ -557,9 +606,15 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
           const textRow = () => row() as Extract<typeof cur, { kind: "text" }>;
           return (
             <li class="chat-line" data-role={textRow().role}>
-              <span class="chat-speaker">{textRow().role === "user" ? t("あなた", "You") : textRow().role === "assistant" ? agentLabel(props.item.agent) : t("通知", "Notice")}</span>
-              <p>{renderMessageText(textRow().text)}{!textRow().eof && <span class="terminal-cursor"
-                aria-label={ready() && !props.item.recovery ? t("応答中", "Responding") : t("最後に受信した応答", "Last received response")}> ▌</span>}</p>
+              <span class={textRow().role === "system" ? "chat-speaker" : "visually-hidden"}>
+                {textRow().role === "user" ? t("あなた", "You") : textRow().role === "assistant" ? agentLabel(props.item.agent) : t("通知", "Notice")}
+              </span>
+              <MarkdownContent
+                text={textRow().text}
+                streaming={!textRow().eof}
+                streamingLabel={ready() && !props.item.recovery ? t("応答中", "Responding") : t("最後に受信した応答", "Last received response")}
+                onOpenUrl={props.onOpenWebPreview ? (url) => props.onOpenWebPreview?.(url, "url") : undefined}
+              />
             </li>
           );
         }}</For>
@@ -610,13 +665,6 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
           <span class="visually-hidden" role="status">{chat.review.summary()?.state === "open"
             ? t(`未回答の確認カードが${chat.review.summary()?.cards}枚あります。`, `${chat.review.summary()?.cards} unanswered review cards available.`) : ""}</span>
           <Show when={!showReview() && chat.review.error()}><p class="error-message" role="alert">{chat.review.error()}</p></Show>
-        </Show>
-        <Show when={handoffAvailable() && (!awaitingUser() || showHandoff())}>
-          <button type="button" class="action-button chat-handoff" ref={handoffTrigger} aria-haspopup="dialog" title={handoffLabel()}
-            disabled={!connected() || handoffBlocked() || chat.switchingRoute()} onClick={() => setShowHandoff(true)}>
-            <ApiIcon name="arrows-exchange" size={17} />
-            <span>{props.item.api ? t("定額プランに戻す", "Back to Plan") : t("API 作業へ切替", "Switch to API")}</span>
-          </button>
         </Show>
         <Show when={!showResume() && (chat.error() || (ready() && (apiError() || props.item.error)))}>
           <p class="error-message" role="alert">{chat.error() || apiError() || props.item.error}</p>
@@ -765,11 +813,214 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
       <ApiAgentHandoff item={props.item} channel={handoffChannel} blocked={handoffBlocked()} switchRoute={chat.switchApiRoute} onClose={() => {
         setShowHandoff(false);
         requestAnimationFrame(() => {
-          if (handoffTrigger?.isConnected && isTopSheet(handoffTrigger.closest("dialog"))) handoffTrigger.focus({ preventScroll: true });
+          const target = handoffTrigger?.isConnected ? handoffTrigger : controlsTrigger;
+          if (target?.isConnected && isTopSheet(target.closest("dialog"))) target.focus({ preventScroll: true });
         });
       }} />
     </Show>
     </Loading>
+    <Show when={showWorkflow()}>
+      <WorkflowProgressSheet
+        workflow={chat.workflow}
+        sessionAgent={props.item.agent}
+        connected={connected()}
+        onClose={() => {
+          setShowWorkflow(false);
+          props.onAudioSfx?.("sheetClose");
+        }}
+        onQuoteToComposer={(quote) => {
+          setDraft(prev => prev.trim() ? `${prev.trimEnd()}\n\n${quote}\n` : `${quote}\n`);
+        }}
+        onOpenUrl={url => props.onOpenWebPreview?.(url, "url")}
+      />
+    </Show>
+    <Show when={showControls()}>
+      <Sheet
+        class="chat-control-sheet"
+        title={t("会話ツール・設定", "Session Tools & Settings")}
+        preventClose={deleting() || killing()}
+        swipeToDismiss
+        swipeDownToDismiss="header"
+        onClose={() => {
+          setShowControls(false);
+          setConfirmKill(false);
+          setConfirmDelete(false);
+          setControlError(undefined);
+        }}
+      >
+        <div class="chat-control-sections">
+          <section class="chat-control-hero">
+            <div class="chat-control-hero-kanji" aria-hidden="true">操</div>
+            <div class="chat-control-hero-copy">
+              <div class="chat-identity">
+                <SessionAgentMark agent={props.item.agent} />
+                <span class="mono">{agentLabel(props.item.agent)}</span>
+                <Show when={props.item.api}><span class="chat-api-route"><ApiIcon name="terminal-2" size={14} />API</span></Show>
+                <span class="chat-state mono" role="status">{state()}</span>
+              </div>
+              <h3 class="chat-control-title">{props.item.title}</h3>
+              <Show when={props.item.cwd}><p class="mono chat-control-cwd">{props.item.cwd}</p></Show>
+            </div>
+          </section>
+
+          <Show when={(props.item.cwd && (props.onOpenFile || props.onOpenDiff)) || props.onOpenWebPreview || chat.workflow.hasNodes()}>
+            <section class="chat-control-section">
+              <div class="chat-control-tiles">
+                <Show when={chat.workflow.hasNodes()}>
+                  <button type="button" class="chat-control-tile" data-accent="run" onClick={() => {
+                    setShowControls(false);
+                    setShowWorkflow(true);
+                  }}>
+                    <span class="chat-control-idx mono" aria-hidden="true">01</span>
+                    <ApiIcon name="bolt" size={22} />
+                    <span>{chat.workflow.runningTaskCount() > 0
+                      ? t(`タスク (${chat.workflow.runningTaskCount()})`, `Tasks (${chat.workflow.runningTaskCount()})`)
+                      : t("タスク", "Tasks")}</span>
+                  </button>
+                </Show>
+                <Show when={props.item.cwd && props.onOpenFile}>
+                  <button type="button" class="chat-control-tile" data-accent="you" onClick={() => {
+                    setShowControls(false);
+                    props.onOpenFile?.(props.item.cwd);
+                  }}>
+                    <span class="chat-control-idx mono" aria-hidden="true">02</span>
+                    <ApiIcon name="folder" size={22} />
+                    <span>{t("ファイル", "Files")}</span>
+                  </button>
+                </Show>
+                <Show when={props.item.cwd && props.onOpenDiff}>
+                  <button type="button" class="chat-control-tile" data-accent="bone" onClick={() => {
+                    setShowControls(false);
+                    props.onOpenDiff?.(props.item.cwd);
+                  }}>
+                    <span class="chat-control-idx mono" aria-hidden="true">03</span>
+                    <UiIcon name="branch" size={22} />
+                    <span>{t("Git 差分", "Git Diff")}</span>
+                  </button>
+                </Show>
+                <Show when={props.onOpenWebPreview}>
+                  <button type="button" class="chat-control-tile" data-accent="ok" onClick={() => {
+                    setShowControls(false);
+                    props.onOpenWebPreview?.("", "url");
+                  }}>
+                    <span class="chat-control-idx mono" aria-hidden="true">04</span>
+                    <UiIcon name="globe" size={22} />
+                    <span>{t("Web プレビュー", "Preview")}</span>
+                  </button>
+                </Show>
+              </div>
+            </section>
+          </Show>
+
+          <Show when={showAgentSettingsSection()}>
+            <section class="chat-control-section">
+              <h4>{t("エージェント設定", "Agent Settings")}</h4>
+              <Show when={props.item.api} fallback={<SessionSettings item={props.item} store={props.store} />}>
+                <ApiAgentSessionSettings chat={chat} ready={ready()} />
+              </Show>
+              <Show when={handoffAvailable()}>
+                <button type="button" class="action-button chat-control-action" ref={handoffTrigger} aria-haspopup="dialog"
+                  disabled={!connected() || handoffBlocked() || chat.switchingRoute()} onClick={() => {
+                    setShowControls(false);
+                    setShowHandoff(true);
+                  }}>
+                  <ApiIcon name="arrows-exchange" size={17} />
+                  <span>{handoffLabel()}</span>
+                </button>
+              </Show>
+            </section>
+          </Show>
+
+          <section class="chat-control-section">
+            <h4>{t("会話の管理", "Manage Session")}</h4>
+            <Show when={controlError()}>{err => <p class="error-message" role="alert">{err()}</p>}</Show>
+            <div class="chat-control-manage">
+              <button type="button" class="action-button chat-control-action" disabled={deleting() || killing()} onClick={() => {
+                props.store.clearSessionCache(props.item);
+                props.onAudioSfx?.("tap");
+                setShowControls(false);
+              }}>
+                <ApiIcon name="refresh" size={16} />
+                <span>{t("キャッシュ消去", "Clear Cache")}</span>
+              </button>
+              <Show when={props.item.live && props.item.sessionName}>
+                <Show when={!confirmKill()} fallback={
+                  <div class="chat-control-confirm">
+                    <p class="muted">{t("実行中のセッションを終了します。よろしいですか？", "End this live session?")}</p>
+                    <div class="chat-control-confirm-row">
+                      <button type="button" class="action-button" disabled={killing()} onClick={() => setConfirmKill(false)}>
+                        {t("キャンセル", "Cancel")}
+                      </button>
+                      <button type="button" class="action-button chat-control-confirm-delete" disabled={killing()} onClick={() => {
+                        setKilling(true);
+                        setControlError(undefined);
+                        props.onAudioSfx?.("tap");
+                        void props.store.killSession(props.item).then(ok => {
+                          setKilling(false);
+                          if (ok) {
+                            setConfirmKill(false);
+                            setShowControls(false);
+                          } else {
+                            setControlError(t("セッションを終了できませんでした。", "Could not end session."));
+                          }
+                        });
+                      }}>
+                        {killing() ? t("終了中…", "Ending…") : t("終了する", "End")}
+                      </button>
+                    </div>
+                  </div>
+                }>
+                  <button type="button" class="action-button chat-control-action chat-control-danger" disabled={deleting() || killing()} onClick={() => {
+                    setControlError(undefined);
+                    setConfirmDelete(false);
+                    setConfirmKill(true);
+                  }}>
+                    <ApiIcon name="player-stop" size={16} />
+                    <span>{t("セッションを終了", "End Session")}</span>
+                  </button>
+                </Show>
+              </Show>
+              <Show when={props.item.agent === "claude" || props.item.agent === "codex"}>
+                <Show when={!confirmDelete()} fallback={
+                  <div class="chat-control-confirm">
+                    <p class="muted">{t("ホスト上の会話履歴を削除します。よろしいですか？", "Delete this conversation on the host?")}</p>
+                    <div class="chat-control-confirm-row">
+                      <button type="button" class="action-button" disabled={deleting()} onClick={() => setConfirmDelete(false)}>
+                        {t("キャンセル", "Cancel")}
+                      </button>
+                      <button type="button" class="action-button chat-control-confirm-delete" disabled={deleting()} onClick={() => {
+                        setDeleting(true);
+                        setControlError(undefined);
+                        void props.store.deleteConversation(props.item).then(result => {
+                          setDeleting(false);
+                          if (result.ok) {
+                            setConfirmDelete(false);
+                            setShowControls(false);
+                          } else {
+                            setControlError(result.error || t("会話を削除できませんでした。", "Could not delete conversation."));
+                          }
+                        });
+                      }}>
+                        {deleting() ? t("削除中…", "Deleting…") : t("削除する", "Delete")}
+                      </button>
+                    </div>
+                  </div>
+                }>
+                  <button type="button" class="action-button chat-control-action chat-control-danger" disabled={deleting() || killing()} onClick={() => {
+                    setControlError(undefined);
+                    setConfirmKill(false);
+                    setConfirmDelete(true);
+                  }}>
+                    <ApiIcon name="x" size={16} />
+                    <span>{t("会話を削除", "Delete Conversation")}</span>
+                  </button>
+                </Show>
+              </Show>
+            </div>
+          </section>
+        </div>
+      </Sheet>
+    </Show>
     <Show when={previewPasted()} keyed>{item => (
       <Sheet title={item.name} class="session-settings-sheet" swipeToDismiss swipeDownToDismiss="header"
         onClose={() => setPreviewPasted(undefined)}>

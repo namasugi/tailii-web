@@ -3,6 +3,7 @@ import { For, Portal, Show } from "@solidjs/web";
 import { t } from "../i18n/locale";
 import type { WebPreviewStore } from "../stores/webPreviewStore";
 import { ApiIcon } from "./ApiIcon";
+import { registerTopLayerDialog, unregisterTopLayerDialog } from "./Sheet";
 import { SignalSpinner, UiIcon } from "./UiIcon";
 import "./webPreview.css";
 
@@ -34,25 +35,63 @@ export function WebPreviewOverlay(props: WebPreviewOverlayProps) {
   const [urlInput, setUrlInput] = createSignal("");
   const [showServers, setShowServers] = createSignal(false);
   const [dialog, setDialog] = createSignal<HTMLDialogElement>();
+  const [motion, setMotion] = createSignal<"enter" | "minimize">();
+  let minimizeTimer: number | undefined;
 
   const selected = () => props.store.selected();
   const hasAny = () => props.store.previews().length > 0;
   const visible = () => props.store.presented();
 
+  function cancelMinimize(): void {
+    if (minimizeTimer !== undefined) {
+      window.clearTimeout(minimizeTimer);
+      minimizeTimer = undefined;
+    }
+    if (motion() === "minimize") setMotion(undefined);
+  }
+
+  function triggerMinimize(): void {
+    const el = dialog();
+    const reduced = typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (!el || !el.open || reduced) {
+      cancelMinimize();
+      props.onMinimize();
+      return;
+    }
+    if (motion() === "minimize") return;
+    setMotion("minimize");
+    window.clearTimeout(minimizeTimer);
+    minimizeTimer = window.setTimeout(() => {
+      minimizeTimer = undefined;
+      props.onMinimize();
+    }, 185);
+  }
+
   // <dialog>.showModal() で他の <Sheet> より手前のトップレイヤーに表示し、
-  // 最小化時は dialog.close() だけ行い DOM 上の <iframe> を維持してリロードを防ぐ。
-  createEffect(() => ({ isVisible: visible(), el: dialog() }), ({ isVisible, el }) => {
+  // 最小化時はアニメーション後に dialog.close() して DOM 上の <iframe> を維持する。
+  createEffect(() => ({ isVisible: visible(), el: dialog(), selectedId: selected()?.id }), ({ isVisible, el }) => {
     if (!el || !el.isConnected) return;
     if (isVisible) {
-      if (!el.open) el.showModal();
+      cancelMinimize();
+      if (!el.open) {
+        setMotion("enter");
+        el.showModal();
+        registerTopLayerDialog(el);
+      }
     } else if (el.open) {
+      cancelMinimize();
+      unregisterTopLayerDialog(el);
       el.close();
     }
   });
 
   onCleanup(() => {
+    cancelMinimize();
     const el = dialog();
-    if (el?.open) el.close();
+    if (el) {
+      unregisterTopLayerDialog(el);
+      if (el.open) el.close();
+    }
   });
 
   const counterText = () => {
@@ -70,14 +109,21 @@ export function WebPreviewOverlay(props: WebPreviewOverlayProps) {
           class="wp-overlay"
           aria-label={selected()?.label ?? "Web"}
           data-presented={visible() ? "true" : "false"}
+          data-motion={motion()}
+          inert={motion() === "minimize" ? true : undefined}
+          onAnimationEnd={(event) => {
+            if (event.target === event.currentTarget && event.animationName === "wp-restore-in" && motion() === "enter") {
+              setMotion(undefined);
+            }
+          }}
           onCancel={event => {
             event.preventDefault();
-            props.onMinimize();
+            triggerMinimize();
           }}
         >
           <header class="wp-header">
             <button type="button" class="icon-button" aria-label={t("最小化", "Minimize")} title={t("最小化", "Minimize")}
-              onClick={() => props.onMinimize()}>
+              onClick={triggerMinimize}>
               <ApiIcon name="chevron-down" size={20} />
             </button>
             <div class="wp-title-group">
@@ -125,9 +171,10 @@ export function WebPreviewOverlay(props: WebPreviewOverlayProps) {
               </Show>
               <button type="button" class="icon-button" aria-label={t("閉じる", "Close")} title={t("閉じる", "Close")}
                 onClick={() => {
+                  cancelMinimize();
                   const cur = selected();
                   if (cur) props.store.closePreview(cur.id);
-                  else props.onMinimize();
+                  else triggerMinimize();
                 }}>
                 <ApiIcon name="x" size={18} />
               </button>

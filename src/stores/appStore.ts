@@ -17,8 +17,9 @@ import type {
   MessageOf, RemotePendingSnapshotItem, SessionInfo, SessionSearchResult,
 } from "../protocol/messages";
 import {
-  fetchAccountUsage, resolveDefaultWsUrl, WsClient, type ConnectionStatus, type SocketLike,
+  fetchAccountUsage, resolveDefaultWsUrl, WireRequestError, WsClient, type ConnectionStatus, type SocketLike,
 } from "../protocol/wsClient";
+import { createAuthStore } from "./authStore";
 import { createChatStore } from "./chatStore";
 
 type Agent = "claude" | "codex";
@@ -40,7 +41,7 @@ const recoveryStaleAfter = 10_000;
 const recoveryRetryDelay = 3_000;
 const recoverySnapshotGrace = 1_000;
 const demoEndpoint = "demo";
-const filterKeys: SessionFilterKey[] = ["live", "turn", "unread", "worktree", "claude", "codex", "api"];
+const filterKeys: SessionFilterKey[] = ["live", "turn", "unread", "worktree", "claude", "codex", "agy", "api"];
 
 function browserStorage(): BrowserStorage | undefined {
   try { return globalThis.localStorage; } catch { return undefined; }
@@ -142,6 +143,11 @@ export function createAppStore(options: StoreOptions = {}) {
   const [bodySearch, setBodySearch] = createSignal<BodySearch>({ items: [], loading: false, query: "" });
   const [noticeRevision, setNoticeRevision] = createSignal(0);
   const newSessionSocket = () => !demoMode && online ? client : undefined;
+  const auth = createAuthStore({
+    socket: newSessionSocket,
+    version,
+    demo: () => demoMode,
+  });
   const chat = createChatStore(newSessionSocket, version, () => demoMode, registerNewSession, (item, id, kind) => {
     const waiting = [...currentPending.values()].find(entry => entry.id === id && entry.kind === kind
       && (entry.session === item.sessionName || entry.session === item.sessionId));
@@ -329,6 +335,8 @@ export function createAppStore(options: StoreOptions = {}) {
 
   function resetLiveData(): void {
     chat.leave();
+    chat.clearPendingInitialMessages();
+    auth.reset();
     clearTimeout(refreshTimer);
     clearInterval(updateTimer);
     online = false;
@@ -630,6 +638,9 @@ export function createAppStore(options: StoreOptions = {}) {
       case "codex_update_response":
         publishUpdate(message.type === "claude_update_response" ? "claude" : "codex", message.update);
         break;
+      case "auth_flow_event":
+        auth.ingestEvent(message.flow);
+        break;
       case "host_notices":
       case "task_notification":
       case "tailii_bot_result":
@@ -858,7 +869,7 @@ export function createAppStore(options: StoreOptions = {}) {
     searchResults = [];
     searchCoordinates = { query, loading: true, message: undefined };
     projectSearchResults();
-    const providerOnly = currentFilters.claude === "only" || currentFilters.codex === "only";
+    const providerOnly = currentFilters.claude === "only" || currentFilters.codex === "only" || currentFilters.agy === "only";
     const agents = (["claude", "codex"] as const).filter(agent => {
       if (currentFilters.api === "only" && agent === "codex") return false;
       return providerOnly ? currentFilters[agent] === "only" : currentFilters[agent] !== "exclude";
@@ -940,6 +951,237 @@ export function createAppStore(options: StoreOptions = {}) {
     return pinned;
   }
 
+  function markRead(item: SessionListItem): void {
+    unread.markRead(endpoint, item);
+    publishList();
+  }
+
+  function clearSessionCache(item: SessionListItem): void {
+    chat.clearCache(item.key);
+    unread.markRead(endpoint, item);
+    publishList();
+  }
+
+  function dropPendingForSession(name?: string, sessionId?: string): void {
+    let changed = false;
+    for (const [key, entry] of currentPending) {
+      if ((name && entry.session === name) || (sessionId && entry.session === sessionId)) {
+        currentPending.delete(key);
+        changed = true;
+      }
+    }
+    if (changed) setPending([...currentPending.values()]);
+  }
+
+  function removeNewlyCreatedFor(item: SessionListItem): void {
+    newlyCreated.delete(item.key);
+    if (item.sessionName) {
+      for (const [key, entry] of newlyCreated) {
+        if (entry.row.sessionName === item.sessionName) newlyCreated.delete(key);
+      }
+    }
+  }
+
+  async function killSession(item: SessionListItem): Promise<boolean> {
+    const name = item.sessionName;
+    if (!name || !item.live) return false;
+    if (!demoMode && (!online || !client)) return false;
+
+    if (demoMode) {
+      unread.markRead(endpoint, item);
+      activity.retireRuntime(name);
+      receivedStatus.delete(name);
+      dropPendingForSession(name, item.sessionId);
+      removeNewlyCreatedFor(item);
+      runtimes = runtimes.map(rt => rt.name === name ? { ...rt, alive: false } : rt);
+      history = history.map(row => row.liveSessionName === name ? { ...row, liveSessionName: undefined } : row);
+      publishList();
+      if (selected?.key === item.key && selected) {
+        chat.syncRuntime(selected);
+      }
+      return true;
+    }
+
+    const socket = client!;
+    const epoch = generation;
+
+    removeNewlyCreatedFor(item);
+    runtimes = runtimes.filter(rt => rt.name !== name);
+    history = history.map(row => row.liveSessionName === name ? { ...row, liveSessionName: undefined } : row);
+    publishList();
+    try {
+      const reply = await socket.request(
+        { type: "session_kill", v: version(), id: socket.makeId(), name },
+        20_000,
+        { accept: msg => msg.type === "session_list_response" },
+      );
+      if (!currentChannel(socket, epoch)) return false;
+      unread.markRead(endpoint, item);
+      activity.retireRuntime(name);
+      receivedStatus.delete(name);
+      dropPendingForSession(name, item.sessionId);
+      if (reply.type === "session_list_response") {
+        runtimes = reply.sessions;
+        publishList(true);
+      }
+      scheduleList(socket, epoch, 250);
+      return true;
+    } catch (error) {
+      if (currentChannel(socket, epoch)) {
+        reportError(error, "session-kill");
+        scheduleList(socket, epoch, 0);
+      }
+      return false;
+    }
+  }
+
+  async function deleteConversation(item: SessionListItem): Promise<{ ok: boolean; error?: string }> {
+    if (item.agent !== "claude" && item.agent !== "codex") {
+      return { ok: false, error: t("このエージェントの会話削除は未対応です。", "Deleting conversations is not supported for this agent.") };
+    }
+    const finalizeLocalDelete = () => {
+      chat.clearCache(item.key);
+      if (item.sessionName) {
+        activity.retireRuntime(item.sessionName);
+        receivedStatus.delete(item.sessionName);
+        runtimes = runtimes.filter(rt => rt.name !== item.sessionName);
+      }
+      dropPendingForSession(item.sessionName, item.sessionId);
+      history = history.filter(row => !(row.sessionId === item.sessionId && (row.agent ?? "claude") === item.agent));
+      removeNewlyCreatedFor(item);
+      if (searchResults.length > 0) {
+        searchResults = searchResults.filter(row => !(row.sessionId === item.sessionId && (row.agent ?? "claude") === item.agent));
+        projectSearchResults();
+      }
+      if (selected?.key === item.key) closeDetail();
+      publishList();
+    };
+
+    if (demoMode) {
+      finalizeLocalDelete();
+      return { ok: true };
+    }
+    if (!online || !client) {
+      return { ok: false, error: t("ホストに接続していません。", "Not connected to host.") };
+    }
+    const socket = client;
+    const epoch = generation;
+    try {
+      let archiveDeleteToken: string | undefined;
+      if (item.agent === "codex") {
+        try {
+          const prep = await socket.request(
+            { type: "conversation_delete_prepare", v: version(), id: socket.makeId(), sessionId: item.sessionId, agent: "codex" },
+            15_000,
+            { accept: msg => msg.type === "conversation_delete_prepare_result" },
+          );
+          if (!currentChannel(socket, epoch)) return { ok: false, error: t("接続が切れました。", "Connection lost.") };
+          if (prep.type === "conversation_delete_prepare_result") {
+            if (!prep.ok) {
+              const message = prep.error || t("削除の準備に失敗しました。", "Failed to prepare deletion.");
+              reportError(message, "conversation-delete");
+              return { ok: false, error: message };
+            }
+            archiveDeleteToken = prep.archiveDeleteToken ?? undefined;
+          }
+        } catch (prepError) {
+          if (!currentChannel(socket, epoch)) return { ok: false, error: t("接続が切れました。", "Connection lost.") };
+          // 旧ホスト等で prepare 未対応の場合のみ本削除へフォールバックする
+          const unsupported = prepError instanceof WireRequestError
+            && (prepError.code === "unknown_message" || prepError.code === "unsupported" || prepError.code === "unknown_type");
+          if (!unsupported) throw prepError;
+        }
+      }
+      const reply = await socket.request(
+        {
+          type: "conversation_delete",
+          v: version(),
+          id: socket.makeId(),
+          sessionId: item.sessionId,
+          agent: item.agent,
+          ...(archiveDeleteToken ? { archiveDeleteToken } : {}),
+        },
+        30_000,
+        { accept: msg => msg.type === "conversation_delete_result" },
+      );
+      if (!currentChannel(socket, epoch)) return { ok: false, error: t("接続が切れました。", "Connection lost.") };
+      if (reply.type !== "conversation_delete_result" || !reply.ok) {
+        const message = (reply.type === "conversation_delete_result" && reply.error)
+          || t("会話を削除できませんでした。", "Could not delete conversation.");
+        reportError(message, "conversation-delete");
+        return { ok: false, error: message };
+      }
+      finalizeLocalDelete();
+      scheduleList(socket, epoch, 250);
+      return { ok: true };
+    } catch (error) {
+      const message = errorText(error);
+      if (currentChannel(socket, epoch)) reportError(error, "conversation-delete");
+      return { ok: false, error: message };
+    }
+  }
+
+  async function renameSession(item: SessionListItem, nextTitle: string): Promise<boolean> {
+    const trimmed = nextTitle.trim();
+    if (!trimmed) return false;
+    const applyLocalRename = () => {
+      history = history.map(row => row.sessionId === item.sessionId && (row.agent ?? "claude") === item.agent
+        ? { ...row, title: trimmed } : row);
+      if (item.sessionName) {
+        runtimes = runtimes.map(rt => rt.name === item.sessionName ? { ...rt, displayTitle: trimmed } : rt);
+      }
+      const created = newlyCreated.get(item.key);
+      if (created) newlyCreated.set(item.key, { ...created, row: { ...created.row, title: trimmed } });
+      if (searchResults.length > 0) {
+        searchResults = searchResults.map(row => row.sessionId === item.sessionId && (row.agent ?? "claude") === item.agent
+          ? { ...row, title: trimmed } : row);
+        projectSearchResults();
+      }
+      publishList();
+    };
+    if (demoMode) {
+      applyLocalRename();
+      return true;
+    }
+    if (!online || !client) return false;
+    const socket = client;
+    const epoch = generation;
+    try {
+      if (item.agent === "codex") {
+        const reply = await socket.request(
+          { type: "codex_thread_title_set", v: version(), id: socket.makeId(), threadId: item.sessionId, title: trimmed },
+          15_000,
+          { accept: msg => msg.type === "codex_thread_title_set_result" },
+        );
+        if (!currentChannel(socket, epoch)) return false;
+        if (reply.type !== "codex_thread_title_set_result" || !reply.ok) {
+          reportError((reply.type === "codex_thread_title_set_result" && reply.error) || t("タイトルを変更できませんでした。", "Could not rename session."), "session-rename");
+          return false;
+        }
+      } else if (item.agent === "claude" && item.sessionName) {
+        const reply = await socket.request(
+          { type: "session_title_set", v: version(), id: socket.makeId(), session: item.sessionName, title: trimmed },
+          15_000,
+          { accept: msg => msg.type === "session_title_set_result" },
+        );
+        if (!currentChannel(socket, epoch)) return false;
+        if (reply.type !== "session_title_set_result" || !reply.ok) {
+          reportError((reply.type === "session_title_set_result" && reply.error) || t("タイトルを変更できませんでした。", "Could not rename session."), "session-rename");
+          return false;
+        }
+      } else {
+        reportError(t("停止中の Claude 会話のタイトル変更は未対応です。", "Renaming stopped Claude conversations is not supported."), "session-rename");
+        return false;
+      }
+      applyLocalRename();
+      scheduleList(socket, epoch, 300);
+      return true;
+    } catch (error) {
+      if (currentChannel(socket, epoch)) reportError(error, "session-rename");
+      return false;
+    }
+  }
+
   function registerNewSession(item: SessionListItem): void {
     if (selected?.key === item.key) {
       const previousName = selected.sessionName;
@@ -982,7 +1224,8 @@ export function createAppStore(options: StoreOptions = {}) {
     },
     start, dispose, setDemo, connect, disconnect, resetUrl, setFilters, setQuery,
     applyFilterTab, saveFilterTab, updateFilterTab, renameFilterTab, removeFilterTab,
-    searchBody, openDetail, closeDetail, togglePin, refreshUsage, requestUpdate, chat, newSessionSocket, registerNewSession,
+    searchBody, openDetail, closeDetail, togglePin, markRead, clearSessionCache, killSession, deleteConversation, renameSession,
+    refreshUsage, requestUpdate, auth, chat, newSessionSocket, registerNewSession,
   };
 }
 

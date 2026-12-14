@@ -37,6 +37,7 @@ export interface ConnectionSheetProps {
   onDisconnect: () => void;
   onResetUrl: () => void;
   onDemo: (value: boolean) => void;
+  onOpenAuth?: () => void;
   onClose?: () => void;
 }
 
@@ -86,6 +87,15 @@ export function ConnectionSheet(props: ConnectionSheetProps) {
         <button type="button" aria-pressed={!props.demo ? "true" : "false"} onClick={() => props.onDemo(false)}>{t("実ホスト接続", "Live Host")}</button>
         <button type="button" aria-pressed={props.demo ? "true" : "false"} onClick={() => props.onDemo(true)}>{t("デモ標本", "Demo Mode")}</button>
       </div>
+      <Show when={props.onOpenAuth}>
+        {(openAuth) => (
+          <div class="button-group" style={{ "margin-top": "10px" }}>
+            <button type="button" class="action-button" onClick={() => openAuth()()}>
+              {t("アカウント・MCP 認証を開く", "Open Account & MCP Auth")}
+            </button>
+          </div>
+        )}
+      </Show>
       <Show when={props.hello}>
         {(hello) => (
           <section class="connection-specs">

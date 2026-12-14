@@ -946,42 +946,24 @@ describe("九尾ステージの描画ライフサイクル", () => {
     page.stage.dispose();
   });
 
-  it("リグの読み込み中に完了した作業の口パクを再生しない", async () => {
-    const rig = { frame: vi.fn<(now: number, state: State) => boolean>(() => true), dispose: vi.fn() };
-    let finish!: (mounted: typeof rig) => void;
-    mount.mockReturnValueOnce(new Promise<typeof rig>((resolve) => { finish = resolve; }));
-    const page = browser();
-    const running = slot("run", 1);
-    page.update({ slots: [running], positions: tailPositions(1) });
-    await vi.dynamicImportSettled();
-    page.update({ slots: [{ ...running, state: "idle" }], positions: tailPositions(1) });
-    finish(rig);
-    await vi.dynamicImportSettled();
-    page.frame(10);
-    expect(rig.frame).toHaveBeenCalledOnce();
-    expect(rig.frame.mock.lastCall?.[1].mouthOpen).toBeUndefined();
-    page.stage.dispose();
-  });
-
-  it("口パク中に発話元が一覧から消えた時は、次の口パクを取り消す", async () => {
+  it("作業中セッションのスニペット更新だけでは無音の口パクを繰り返さない", async () => {
     const rig = { frame: vi.fn<(now: number, state: State) => boolean>(() => true), dispose: vi.fn() };
     mount.mockResolvedValueOnce(rig);
     const page = browser();
     await vi.dynamicImportSettled();
     const first = slot("run", 1);
-    const second = slot("run", 2);
     page.update({ slots: [first], positions: tailPositions(1) });
     page.frame(10);
-    page.update({ slots: [first, second], positions: tailPositions(2) });
+    page.update({ slots: [{ ...first, snippet: "ファイルを確認中…" }], positions: tailPositions(1) });
     page.frame(75);
-    expect(rig.frame.mock.lastCall?.[1].mouthOpen).toBeGreaterThan(.35);
-    page.update({ slots: [first], positions: tailPositions(1) });
-    page.frame(1320);
+    expect(rig.frame.mock.lastCall?.[1].mouthOpen).toBeUndefined();
+    page.update({ slots: [{ ...first, snippet: "テストを実行中… 12s" }], positions: tailPositions(1) });
+    page.frame(150);
     expect(rig.frame.mock.lastCall?.[1].mouthOpen).toBeUndefined();
     page.stage.dispose();
   });
 
-  it("両姿勢で XY の視線と進捗の口パクを描き、元の表情に戻る", async () => {
+  it("両姿勢で XY の視線と発話キューの口パクを描き、元の表情に戻る", async () => {
     for (const stance of ["stand", "lie"] as const) {
       const rig = { frame: vi.fn<(now: number, state: State) => boolean>(() => true), dispose: vi.fn() };
       mount.mockResolvedValueOnce(rig);
@@ -999,12 +981,12 @@ describe("九尾ステージの描画ライフサイクル", () => {
       page.frame(26);
       expect(rig.frame).toHaveBeenLastCalledWith(26, { mood: "idle" });
 
-      const running = slot("run", 1);
-      page.update({ slots: [running], positions: tailPositions(1) });
+      page.update({
+        slots: [slot("run", 1)], positions: tailPositions(1),
+        voiceCue: { seq: 1, text: "現在の作業、確認中。", hasAudio: false },
+      });
       page.frame(42);
-      page.update({ slots: [{ ...running, snippet: "現在の作業、確認中。" }], positions: tailPositions(1) });
       page.frame(110);
-      expect(rig.frame).toHaveBeenLastCalledWith(110, expect.objectContaining({ mouthOpen: expect.any(Number) }));
       expect(rig.frame.mock.lastCall?.[1].mouthOpen).toBeGreaterThan(.35);
 
       page.frame(1450);

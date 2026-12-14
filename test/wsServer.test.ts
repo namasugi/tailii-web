@@ -11,7 +11,9 @@ import { createImageThumbnailRelay } from "../server/imageThumbnailRelay.js";
 import {
   createHostEngineBridge,
   createNdjsonOutput,
+  formatHostStderrLine,
   isAllowedWebSocketOrigin,
+  isRoutineHostStderrLine,
   resolveHostEngineCommand,
   resolveStaticFilePath,
   startWebServer,
@@ -61,7 +63,7 @@ describe("Web サーバーの境界", () => {
     expect(isAllowedWebSocketOrigin(origin)).toBe(false);
   });
 
-  it("追加の Origin は正規形の完全一致のみを許可する", () => {
+  it("追加の Origin は正規形の完全一致のみを許可し、listenPort 指定時は別ポートのループバックを拒否する", () => {
     const options = { allowedOrigins: ["https://example.net:8443", "http://localhost/", "null"] };
     expect(isAllowedWebSocketOrigin("https://example.net:8443", options)).toBe(true);
     expect(isAllowedWebSocketOrigin("https://example.net", options)).toBe(false);
@@ -70,6 +72,17 @@ describe("Web サーバーの境界", () => {
     expect(isAllowedWebSocketOrigin(undefined, options)).toBe(false);
     expect(isAllowedWebSocketOrigin(undefined, { allowMissingOrigin: true })).toBe(true);
     expect(isAllowedWebSocketOrigin("", { allowMissingOrigin: true })).toBe(true);
+
+    // M-4: listenPort 指定時は自ポートと明示許可 Origin・Tailscale HTTPS のみ許可
+    const portOpts = { listenPort: 47832, allowedOrigins: ["http://localhost:5173"] };
+    expect(isAllowedWebSocketOrigin("http://127.0.0.1:47832", portOpts)).toBe(true);
+    expect(isAllowedWebSocketOrigin("http://localhost:47832", portOpts)).toBe(true);
+    expect(isAllowedWebSocketOrigin("http://[::1]:47832", portOpts)).toBe(true);
+    expect(isAllowedWebSocketOrigin("http://localhost:5173", portOpts)).toBe(true);
+    expect(isAllowedWebSocketOrigin("https://demo-box.tail0000.ts.net", portOpts)).toBe(true);
+    expect(isAllowedWebSocketOrigin("http://127.0.0.1:5173", portOpts)).toBe(false);
+    expect(isAllowedWebSocketOrigin("http://127.0.0.1:3000", portOpts)).toBe(false);
+    expect(isAllowedWebSocketOrigin("http://localhost:3000", portOpts)).toBe(false);
   });
 
   it("WebSocket のテキストを NDJSON に整形する", () => {
@@ -183,6 +196,124 @@ ${body}
       await rm(temporary, { recursive: true, force: true });
     }
   }, 10_000);
+
+  it("通常運用の engine / serve 標準エラーログを既定で抑制し、エラー行や詳細モードでは整形して出す", async () => {
+    expect(isRoutineHostStderrLine("[tailii-host engine] 起動（横断制御チャネル）")).toBe(true);
+    expect(isRoutineHostStderrLine("[tailii-host engine] channel_hello negotiated v=5 client=1.0 (10)")).toBe(true);
+    expect(isRoutineHostStderrLine("[tailii-host engine] Codex Remote Control: CLI 1.0、稼働版 1.0、管理 公式管理")).toBe(true);
+    expect(isRoutineHostStderrLine("[tailii-host serve] socket: /tmp/demo.sock")).toBe(true);
+    expect(isRoutineHostStderrLine("[tailii-host serve] listening on /tmp/demo.sock")).toBe(true);
+    expect(isRoutineHostStderrLine("[tailii-host serve] hook クライアント接続")).toBe(true);
+    expect(isRoutineHostStderrLine("[tailii-host serve] stdin→broadcast: EOF")).toBe(true);
+    expect(isRoutineHostStderrLine("[tailii-host engine] 異常終了: Error: boom")).toBe(false);
+    expect(isRoutineHostStderrLine("[tailii-host engine] pane_preview 書込失敗: EPIPE", false)).toBe(false);
+    expect(isRoutineHostStderrLine("[tailii-host engine] pane_preview 書込失敗: EPIPE", true)).toBe(true);
+
+    expect(formatHostStderrLine("[tailii-host engine] 異常終了: boom", "engine")).toBe("[tailii-host engine] 異常終了: boom");
+    expect(formatHostStderrLine("Unhandled error", "engine")).toBe("[tailii-host engine] Unhandled error");
+    expect(formatHostStderrLine("Unhandled error", "serve")).toBe("[tailii-host serve] Unhandled error");
+
+    const temporary = await mkdtemp(join(tmpdir(), "tailii-web-stderr-"));
+    try {
+      const normalScript = join(temporary, "normal.mjs");
+      await writeFile(normalScript, [
+        'process.stderr.write("[tailii-host engine] 起動（横断制御チャネル）\\n");',
+        'process.stderr.write("[tailii-host engine] channel_hello negotiated v=5\\n");',
+        'process.stderr.write("[tailii-host serve] listening on /tmp/x.sock\\n");',
+        'process.stderr.write("[tailii-host engine] 実際のエラー: 接続失敗\\n");',
+        'process.exit(0);',
+      ].join("\n"));
+
+      // 既定モード: 通常ログは出さず、エラー行のみ接頭辞の重複なしで出力する
+      const quietLog = vi.fn<(message: string) => void>();
+      const quietInput = new PassThrough();
+      await createHostEngineBridge({ hostCliPath: normalScript, hostNodePath: process.execPath, log: quietLog, verbose: false })({
+        input: quietInput,
+        output: createNdjsonOutput(() => {}),
+      });
+      quietInput.destroy();
+      expect(quietLog.mock.calls.flat()).toEqual(["[tailii-host engine] 実際のエラー: 接続失敗"]);
+
+      // 詳細モード: 通常ログもそのまま出力する
+      const verboseLog = vi.fn<(message: string) => void>();
+      const verboseInput = new PassThrough();
+      await createHostEngineBridge({ hostCliPath: normalScript, hostNodePath: process.execPath, log: verboseLog, verbose: true })({
+        input: verboseInput,
+        output: createNdjsonOutput(() => {}),
+      });
+      verboseInput.destroy();
+      expect(verboseLog.mock.calls.flat()).toEqual([
+        "[tailii-host engine] 起動（横断制御チャネル）",
+        "[tailii-host engine] channel_hello negotiated v=5",
+        "[tailii-host serve] listening on /tmp/x.sock",
+        "[tailii-host engine] 実際のエラー: 接続失敗",
+      ]);
+
+      // 異常終了時: 直前まで抑制していた通常ログも診断用にまとめて吐き出す（エラー行が先にあった場合は見出し付き）
+      const crashScript = join(temporary, "crash.mjs");
+      await writeFile(crashScript, [
+        'process.stderr.write("[tailii-host engine] 起動（横断制御チャネル）\\n");',
+        'process.exit(2);',
+      ].join("\n"));
+      const crashLog = vi.fn<(message: string) => void>();
+      const crashInput = new PassThrough();
+      await expect(createHostEngineBridge({ hostCliPath: crashScript, hostNodePath: process.execPath, log: crashLog, verbose: false })({
+        input: crashInput,
+        output: createNdjsonOutput(() => {}),
+      })).rejects.toThrow("異常終了");
+      crashInput.destroy();
+      expect(crashLog.mock.calls.flat()).toEqual(["[tailii-host engine] 起動（横断制御チャネル）"]);
+
+      // 既定の TAILII_DEBUG=1 フォールバックと verbose: false 上書き
+      const prevDebug = process.env.TAILII_DEBUG;
+      process.env.TAILII_DEBUG = "1";
+      try {
+        const envLog = vi.fn<(message: string) => void>();
+        const envInput = new PassThrough();
+        await createHostEngineBridge({ hostCliPath: normalScript, hostNodePath: process.execPath, log: envLog })({
+          input: envInput,
+          output: createNdjsonOutput(() => {}),
+        });
+        envInput.destroy();
+        expect(envLog.mock.calls.flat()).toHaveLength(4);
+
+        const overrideLog = vi.fn<(message: string) => void>();
+        const overrideInput = new PassThrough();
+        await createHostEngineBridge({ hostCliPath: normalScript, hostNodePath: process.execPath, log: overrideLog, verbose: false })({
+          input: overrideInput,
+          output: createNdjsonOutput(() => {}),
+        });
+        overrideInput.destroy();
+        expect(overrideLog.mock.calls.flat()).toEqual(["[tailii-host engine] 実際のエラー: 接続失敗"]);
+      } finally {
+        if (prevDebug === undefined) delete process.env.TAILII_DEBUG;
+        else process.env.TAILII_DEBUG = prevDebug;
+      }
+
+      // 20 行超の抑制ログは直近 20 行のみリングバッファに保持され、異常終了時に見出し付きで出力される
+      const floodScript = join(temporary, "flood.mjs");
+      await writeFile(floodScript, [
+        'process.stderr.write("[tailii-host engine] 致命エラー発生\\n");',
+        'for (let i = 1; i <= 25; i++) process.stderr.write(`[tailii-host engine] channel_hello negotiated v=${i}\\n`);',
+        'process.exit(3);',
+      ].join("\n"));
+      const floodLog = vi.fn<(message: string) => void>();
+      const floodInput = new PassThrough();
+      await expect(createHostEngineBridge({ hostCliPath: floodScript, hostNodePath: process.execPath, log: floodLog, verbose: false })({
+        input: floodInput,
+        output: createNdjsonOutput(() => {}),
+      })).rejects.toThrow("異常終了");
+      floodInput.destroy();
+      const floodLines = floodLog.mock.calls.flat();
+      expect(floodLines[0]).toBe("[tailii-host engine] 致命エラー発生");
+      expect(floodLines[1]).toBe("[tailii-host engine] 異常終了前の省略ログ:");
+      expect(floodLines).toHaveLength(22);
+      expect(floodLines[2]).toBe("[tailii-host engine] channel_hello negotiated v=6");
+      expect(floodLines[21]).toBe("[tailii-host engine] channel_hello negotiated v=25");
+    } finally {
+      await rm(temporary, { recursive: true, force: true });
+    }
+  });
 });
 
 const SECURITY_HEADERS = {
@@ -278,16 +409,18 @@ describe("Web サーバーの実ソケット統合", () => {
     await expect(getResponse(port, "/ws/hidden.js")).resolves.toMatchObject({ status: 404 });
   });
 
-  it("Origin の欠落と不正 Origin を拒否し、それ以外の upgrade パスは見つからない", async () => {
+  it("Origin の欠落・不正 Origin・別ポートのループバック Origin を拒否し、それ以外の upgrade パスは見つからない", async () => {
     const { port } = await start();
-    for (const origin of [undefined, "https://example.net"]) {
+    const otherPort = port === 5173 ? 5174 : 5173;
+    for (const origin of [undefined, "https://example.net", `http://127.0.0.1:${otherPort}`, `http://localhost:${otherPort}`]) {
       await expect(getRejectedUpgrade(port, "/ws", origin)).resolves.toMatchObject({ status: 403, headers: SECURITY_HEADERS });
     }
-    await expect(getRejectedUpgrade(port, "/ws/extra", ORIGINS[0])).resolves.toMatchObject({ status: 404, headers: SECURITY_HEADERS });
+    await expect(getRejectedUpgrade(port, "/ws/extra", `http://127.0.0.1:${port}`)).resolves.toMatchObject({ status: 404, headers: SECURITY_HEADERS });
   });
 
-  it.each(ORIGINS)("双方向に NDJSON を中継する %s", async (origin) => {
+  it.each(["self", ORIGINS[1]])("双方向に NDJSON を中継する %s", async (target) => {
     const { port } = await start();
+    const origin = target === "self" ? `http://127.0.0.1:${port}` : target;
     const ws = connect(port, origin, "/ws?client=test");
     let handshake: { status: number | undefined; headers: IncomingHttpHeaders } | undefined;
     ws.on("upgrade", (response) => { handshake = { status: response.statusCode, headers: response.headers }; });
@@ -307,7 +440,7 @@ describe("Web サーバーの実ソケット統合", () => {
 
   it("バイナリを受け取ると 1003 で切断する", async () => {
     const { port } = await start();
-    const ws = connect(port, ORIGINS[0]);
+    const ws = connect(port, `http://127.0.0.1:${port}`);
     await once(ws, "open");
     const closed = waitForClose(ws);
     ws.send(Buffer.of(1));
@@ -317,9 +450,10 @@ describe("Web サーバーの実ソケット統合", () => {
 
   it("上限に達すると 503 を返し、終了時に既存接続を閉じる", async () => {
     const running = await start({ maxConnections: 1 });
-    const first = connect(running.port, ORIGINS[0]);
+    const selfOrigin = `http://127.0.0.1:${running.port}`;
+    const first = connect(running.port, selfOrigin);
     await once(first, "open");
-    await expect(getRejectedUpgrade(running.port, "/ws", ORIGINS[0])).resolves.toMatchObject({ status: 503, headers: SECURITY_HEADERS });
+    await expect(getRejectedUpgrade(running.port, "/ws", selfOrigin)).resolves.toMatchObject({ status: 503, headers: SECURITY_HEADERS });
     const closed = waitForClose(first);
     await running.close();
     const code = await closed;
@@ -340,7 +474,7 @@ lines.on("line", (line) => {
 lines.on("close", () => writeFileSync(new URL("./stopped", import.meta.url), "EOF"));
 `);
     const running = await start({ createEngine: createHostEngineBridge({ hostCliPath: script, hostNodePath: process.execPath }) });
-    const ws = connect(running.port, ORIGINS[0]);
+    const ws = connect(running.port, `http://127.0.0.1:${running.port}`);
     await once(ws, "open");
     const message = once(ws, "message");
     ws.send('{"x":"狸"}');
@@ -366,7 +500,7 @@ process.stdout.write(JSON.stringify({ pid: process.pid }) + "\\n");
       createEngine: createHostEngineBridge({ hostCliPath: script, hostNodePath: process.execPath }),
       log,
     });
-    const ws = connect(running.port, ORIGINS[0]);
+    const ws = connect(running.port, `http://127.0.0.1:${running.port}`);
     // エンジンが接続直後に送るため、open の完了を待つ前に購読する。
     const [data] = await once(ws, "message");
     const { pid } = JSON.parse(data.toString()) as { pid: number };
@@ -393,7 +527,7 @@ process.stdout.write(JSON.stringify({ pid: process.pid }) + "\\n");
         output.write('{"done":true}');
       },
     });
-    const ws = connect(port, ORIGINS[0]);
+    const ws = connect(port, `http://127.0.0.1:${port}`);
     await once(ws, "open");
     const message = once(ws, "message");
     const closed = waitForClose(ws);
@@ -410,7 +544,7 @@ process.stdout.write(JSON.stringify({ pid: process.pid }) + "\\n");
       createEngine: createHostEngineBridge({ hostCliPath: "host.mjs", hostNodePath: join(temporary, "missing-node") }),
       log,
     });
-    const ws = connect(running.port, ORIGINS[0]);
+    const ws = connect(running.port, `http://127.0.0.1:${running.port}`);
     const closed = waitForClose(ws);
     await once(ws, "open");
     const code = await closed;
@@ -438,7 +572,7 @@ process.stdout.write(JSON.stringify({ pid: process.pid }) + "\\n");
     });
 
     for (let attempt = 0; attempt < 2; attempt++) {
-      const ws = connect(port, ORIGINS[0]);
+      const ws = connect(port, `http://127.0.0.1:${port}`);
       const [data] = await once(ws, "message");
       const msg = JSON.parse(data.toString()) as { type: string; thumbnail: string };
       expect(msg.type).toBe("image_available");

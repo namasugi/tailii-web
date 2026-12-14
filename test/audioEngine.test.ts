@@ -257,6 +257,107 @@ describe("audioEngine", () => {
     const unlisted = await engine.playSfx("send", 0.7);
     expect(unlisted).toEqual({ played: true, source: "synth" });
     expect(fetchMock.mock.calls.some(([u]) => String(u).includes("send.mp3"))).toBe(false);
+    engine.dispose();
+  });
+
+  it("does not schedule audio or stick speaking=true when AudioContext stays suspended/interrupted", async () => {
+    const { AudioContextCtor, instances } = createMockAudioContextClass({ initialState: "interrupted" as AudioContextState });
+    const populated: AudioManifest = {
+      version: 1,
+      sfx: {},
+      voice: { ja: { greet: "voice/ja/greet.mp3" }, en: {} },
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("manifest.json")) return new Response(JSON.stringify(populated), { status: 200 });
+      return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+    });
+
+    const engine = createAudioEngine({
+      baseUrl: "/",
+      fetch: fetchMock as unknown as typeof fetch,
+      AudioContext: AudioContextCtor,
+    });
+    await engine.loadManifest();
+    // Make resume() hang forever without switching to "running"
+    await engine.unlock();
+    const ctx = instances[0]!;
+    ctx.state = "interrupted";
+    ctx.resume.mockImplementation(() => new Promise<void>(() => {}));
+
+    const sfx = await engine.playSfx("tap", 0.7);
+    expect(sfx).toEqual({ played: false, source: "none" });
+    expect(ctx.oscillators).toHaveLength(0);
+
+    const voice = await engine.playVoice("greet", "ja", 0.8);
+    expect(voice.played).toBe(false);
+    expect(voice.source).toBe("muted");
+    expect(engine.isSpeakingVoice()).toBe(false);
+    engine.dispose();
+  });
+
+  it("returns muted (not missing) when an in-flight voice is superseded by a newer voice", async () => {
+    const { AudioContextCtor } = createMockAudioContextClass({ initialState: "running" });
+    const populated: AudioManifest = {
+      version: 1,
+      sfx: {},
+      voice: {
+        ja: { greet: "voice/ja/greet.mp3", approval: "voice/ja/approval.mp3" },
+        en: {},
+      },
+    };
+    let resolveFirstFetch!: () => void;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("manifest.json")) return new Response(JSON.stringify(populated), { status: 200 });
+      if (url.endsWith("greet.mp3")) {
+        await new Promise<void>(r => { resolveFirstFetch = r; });
+      }
+      return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+    });
+
+    const engine = createAudioEngine({
+      baseUrl: "/",
+      fetch: fetchMock as unknown as typeof fetch,
+      AudioContext: AudioContextCtor,
+    });
+    await engine.loadManifest();
+
+    const firstPromise = engine.playVoice("greet", "ja", 0.8, { force: true });
+    await Promise.resolve();
+    const secondPromise = engine.playVoice("approval", "ja", 0.8, { force: true });
+    resolveFirstFetch();
+
+    const [first, second] = await Promise.all([firstPromise, secondPromise]);
+    expect(first).toEqual({ played: false, source: "muted", text: VOICE_CATALOG.greet.text.ja });
+    expect(second).toEqual({ played: true, source: "asset", text: VOICE_CATALOG.approval.text.ja });
+    engine.dispose();
+  });
+
+  it("keeps voice playback test continuation intact", async () => {
+    const { AudioContextCtor, instances } = createMockAudioContextClass();
+    const populated: AudioManifest = {
+      version: 1,
+      sfx: { tap: "sfx/tap.mp3" },
+      voice: {
+        ja: { greet: "voice/ja/greet.mp3", approval: "voice/ja/approval.mp3" },
+        en: { greet: "voice/en/greet.mp3" },
+      },
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/app/audio/manifest.json") return new Response(JSON.stringify(populated), { status: 200 });
+      if (url.endsWith(".mp3")) return new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 });
+      return new Response("missing", { status: 404 });
+    });
+    let clock = 1000;
+    const engine = createAudioEngine({
+      baseUrl: "/app/",
+      fetch: fetchMock as unknown as typeof fetch,
+      AudioContext: AudioContextCtor,
+      now: () => clock,
+    });
+    await engine.loadManifest();
 
     // Voice playback + AnalyserNode amplitude + cancellation
     const v1 = await engine.playVoice("greet", "ja", 0.85);
@@ -326,6 +427,39 @@ describe("audioEngine", () => {
     await engine.unlock();
     expect(instances[0]!.resume).toHaveBeenCalledOnce();
     expect(instances[0]!.state).toBe("running");
+    engine.dispose();
+  });
+
+  it("recovers from WebKit 'interrupted' state and closed AudioContext after task switching", async () => {
+    const doc = Object.assign(new EventTarget(), { hidden: false });
+    const win = new EventTarget();
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("window", win);
+
+    const { AudioContextCtor, instances } = createMockAudioContextClass({ initialState: "running" });
+    const engine = createAudioEngine({ AudioContext: AudioContextCtor });
+    await engine.unlock();
+    const firstCtx = instances[0]!;
+
+    // Simulate iOS Safari backgrounding -> WebKit "interrupted" state
+    doc.hidden = true;
+    (firstCtx as { state: string }).state = "interrupted";
+    doc.dispatchEvent(new Event("visibilitychange"));
+    expect(firstCtx.resume).not.toHaveBeenCalled();
+
+    // Returning to foreground resumes interrupted context automatically
+    doc.hidden = false;
+    doc.dispatchEvent(new Event("visibilitychange"));
+    await vi.waitFor(() => expect(firstCtx.resume).toHaveBeenCalledOnce());
+    expect(firstCtx.state).toBe("running");
+
+    // If AudioContext gets closed by OS, next unlock/play recreates a fresh AudioContext
+    firstCtx.state = "closed";
+    const sfx = await engine.playSfx("tap", 0.6);
+    expect(sfx.played).toBe(true);
+    expect(instances).toHaveLength(2);
+    expect(instances[1]!.state).toBe("running");
+
     engine.dispose();
   });
 });

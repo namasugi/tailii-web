@@ -175,9 +175,28 @@ export async function startNewSession(
 export const demoSessionHome = "/demo";
 
 export const demoSessionModels: Record<NewSessionAgent, NewSessionModels> = {
-  claude: { choices: [{ id: "sonnet", label: "Claude Sonnet" }, { id: "opus", label: "Claude Opus" }], defaultLabel: "Claude Sonnet" },
-  codex: { choices: [{ id: "sol", label: "GPT-6.2 Sol" }, { id: "codex", label: "GPT-6.1 Codex" }], defaultLabel: "GPT-6.2 Sol" },
-  agy: { choices: [{ id: "pro", label: "Gemini Pro" }, { id: "flash", label: "Gemini Flash" }], defaultLabel: "Gemini Pro" },
+  claude: {
+    choices: [
+      { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
+      { id: "claude-opus-5-5", label: "Claude Opus 5.5" },
+      { id: "claude-haiku-5-5", label: "Claude Haiku 5.5" },
+    ],
+    defaultLabel: "Claude Sonnet 5.5",
+  },
+  codex: {
+    choices: [
+      { id: "gpt-6.2-sol", label: "GPT-6.2 Sol" },
+      { id: "gpt-6.1-codex", label: "GPT-6.1 Codex" },
+    ],
+    defaultLabel: "GPT-6.2 Sol",
+  },
+  agy: {
+    choices: [
+      { id: "gemini-3.1-pro", label: "Gemini 3.1 Pro" },
+      { id: "gemini-3-flash", label: "Gemini 3 Flash" },
+    ],
+    defaultLabel: "Gemini 3.1 Pro",
+  },
 };
 
 function resolveDemoFolder(path: string): string {

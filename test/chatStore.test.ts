@@ -477,4 +477,150 @@ describe("会話のライブ表示", () => {
       expect(socket.sent.filter(frame => frame.type === "session_start")).toHaveLength(0);
     } finally { store.dispose(); }
   });
+
+  it("バックグラウンド初回送信に background:true を付け、失敗時は自動再送せず手動再送で元の clientMessageId を再利用する", async () => {
+    const { store, socket } = setup();
+    try {
+      const bgItem = { ...apiRow("bg-api"), key: "claude:bg-api", sessionId: "bg-api" };
+      store.chat.queueInitialMessage(bgItem.key, "最初の指示", {
+        sessionName: "bg-api",
+        item: bgItem,
+        sendInBackground: true,
+      });
+      const sentFrame = socket.last("chat_send");
+      expect(sentFrame.session).toBe("bg-api");
+      expect(sentFrame.text).toBe("最初の指示");
+      expect(sentFrame.background).toBe(true);
+      const originalClientId = sentFrame.clientMessageId;
+
+      // ホストが failed（配信不明含む）を返した場合
+      socket.deliver({ type: "chat_send_result", v: 2, id: sentFrame.id, status: "failed", error: "rpc_timeout" });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // 会話を開いても自動再送されず、入力欄へ復元されること（H-3）
+      store.openDetail(bgItem);
+      socket.deliver(stopList((await reachAttach(socket, bgItem)).id, bgItem));
+      socket.deliver(apiStatus("bg-api"));
+      await Promise.resolve();
+      expect(socket.sent.filter(f => f.type === "chat_send")).toHaveLength(1);
+      expect(store.chat.apiRestore()?.texts).toEqual(["最初の指示"]);
+      expect(store.chat.error()).toBeTruthy();
+
+      // 利用者が手動再送したとき、元の clientMessageId と explicitRetry:true が引き継がれること
+      const retryPromise = store.chat.send("最初の指示");
+      await Promise.resolve();
+      const retryFrame = socket.last("chat_send");
+      expect(retryFrame.clientMessageId).toBe(originalClientId);
+      expect(retryFrame.explicitRetry).toBe(true);
+      socket.deliver({ type: "chat_send_result", v: 2, id: retryFrame.id, status: "accepted" });
+      await expect(retryPromise).resolves.toBe(true);
+
+      // ワークフローノードが切断でクリアされること (M-6)
+      store.chat.workflow.seedDemo([
+        { nodeId: "sub-1", toolUseId: "tu-1", agentType: "general", depth: 1, status: "running", ts: Date.now(), label: "worker" },
+      ], {});
+      expect(store.chat.workflow.allNodes()).toHaveLength(1);
+      store.chat.disconnected();
+      expect(store.chat.workflow.allNodes()).toHaveLength(0);
+    } finally { store.dispose(); }
+  });
+
+  it("Codex の配信不明再送で explicitRetry:true と元設定を維持し、前面初回送信中の閉→再オープン→失敗でも即座に復元する", async () => {
+    const { store, socket } = setup();
+    try {
+      // 1) Codex バックグラウンド初回送信失敗 -> 再オープン -> 手動再送で explicitRetry:true と元 clientUserMessageId を維持 (H-3)
+      const codexItem = {
+        ...apiRow("cx-bg"),
+        key: "codex:cx-bg",
+        sessionId: "cx-bg",
+        sessionName: "cx-bg",
+        agent: "codex" as const,
+        api: false,
+        executionRoute: undefined,
+      };
+      store.chat.queueInitialMessage(codexItem.key, "Codex初回", {
+        sessionName: "cx-bg",
+        item: codexItem,
+        sendInBackground: true,
+      });
+      const cxInitial = socket.last("codex_turn_start");
+      const cxOriginalId = cxInitial.clientUserMessageId;
+      socket.deliver({ type: "codex_turn_start_result", v: 2, id: cxInitial.id, status: "failed", error: "uncertain" });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      store.openDetail(codexItem);
+      socket.deliver(stopList((await reachAttach(socket, codexItem)).id, codexItem));
+      await Promise.resolve();
+      expect(socket.sent.filter(f => f.type === "codex_turn_start")).toHaveLength(1);
+      expect(store.chat.apiRestore()?.texts).toEqual(["Codex初回"]);
+
+      // 確認カード自動生成を途中でオンにしても、手動再送時は元の wire text を維持する (H-3)
+      store.chat.review.setAuto(true);
+      const cxRetry = store.chat.send("Codex初回");
+      await Promise.resolve();
+      const cxRetryFrame = socket.last("codex_turn_start");
+      expect(cxRetryFrame.clientUserMessageId).toBe(cxOriginalId);
+      expect(cxRetryFrame.explicitRetry).toBe(true);
+      expect(cxRetryFrame.text).toBe(cxInitial.text);
+      socket.deliver({ type: "codex_turn_start_result", v: 2, id: cxRetryFrame.id, status: "started" });
+      await expect(cxRetry).resolves.toBe(true);
+      store.chat.review.setAuto(false);
+      store.closeDetail();
+
+      // 2) 前面初回送信中に閉じる -> 再オープンして接続完了 -> 元の送信が失敗 -> 開いている画面へ即復元 (NEW-M-1)
+      const fgItem = {
+        ...apiRow("fg-reopen"),
+        key: "claude:fg-reopen",
+        sessionId: "fg-reopen",
+        sessionName: "fg-reopen",
+        api: false,
+        executionRoute: undefined,
+      };
+      store.chat.queueInitialMessage(fgItem.key, "再オープン復元テスト", { sessionName: "fg-reopen" });
+      store.openDetail(fgItem);
+      socket.deliver(stopList((await reachAttach(socket, fgItem)).id, fgItem));
+      await Promise.resolve();
+      const firstFgSend = socket.last("chat_send");
+      expect(firstFgSend.text).toBe("再オープン復元テスト");
+
+      // 応答が返る前に一度閉じてすぐ開き直す
+      store.closeDetail();
+      store.openDetail(fgItem);
+      socket.deliver(stopList((await reachAttach(socket, fgItem)).id, fgItem));
+      await Promise.resolve();
+
+      // 最初の前面送信が失敗して返る -> 開いている現在の会話へ即座に復元されること
+      socket.deliver({ type: "chat_send_result", v: 2, id: firstFgSend.id, status: "failed", error: "rpc_timeout" });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(store.chat.apiRestore()?.texts).toEqual(["再オープン復元テスト"]);
+      store.closeDetail();
+
+      // 3) 前面初回送信中に閉じる -> 再オープン -> 元の送信が成功した場合は誤って下書き復元しないこと
+      const fgOkItem = {
+        ...apiRow("fg-reopen-ok"),
+        key: "claude:fg-reopen-ok",
+        sessionId: "fg-reopen-ok",
+        sessionName: "fg-reopen-ok",
+        api: false,
+        executionRoute: undefined,
+      };
+      store.chat.queueInitialMessage(fgOkItem.key, "再オープン成功テスト", { sessionName: "fg-reopen-ok" });
+      store.openDetail(fgOkItem);
+      socket.deliver(stopList((await reachAttach(socket, fgOkItem)).id, fgOkItem));
+      await Promise.resolve();
+      const firstOkSend = socket.last("chat_send");
+      store.closeDetail();
+      store.openDetail(fgOkItem);
+      socket.deliver(stopList((await reachAttach(socket, fgOkItem)).id, fgOkItem));
+      await Promise.resolve();
+      const restoreTokenBefore = store.chat.apiRestore()?.token;
+      socket.deliver({ type: "chat_send_result", v: 2, id: firstOkSend.id, status: "accepted" });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(store.chat.apiRestore()?.token).toBe(restoreTokenBefore);
+    } finally { store.dispose(); }
+  });
 });
