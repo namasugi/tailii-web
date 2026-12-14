@@ -1,0 +1,167 @@
+.api-agent-fields,
+.api-agent-budget {
+  display: grid;
+  min-width: 0;
+  gap: 9px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+}
+
+.api-agent-field {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+  color: var(--bone);
+  font-size: 12px;
+  font-weight: 900;
+}
+
+.api-agent-field > span:first-child {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.api-agent-field > span:first-child > .api-icon { color: var(--run); }
+
+.api-agent-fields .api-agent-field input:not([type="radio"]),
+.api-agent-field select {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 0;
+  color: var(--bone);
+  background: var(--surface);
+  font-size: 16px;
+}
+
+.api-agent-fields .api-agent-field input[aria-invalid="true"] { border-color: var(--run); }
+.api-agent-field select:focus-visible {
+  outline: 2px solid var(--ok);
+  outline-offset: -2px;
+}
+
+.api-agent-select { position: relative; }
+.api-agent-select > select { appearance: none; padding-inline-end: 26px; }
+.api-agent-select > select:disabled { color: var(--muted); opacity: 1; }
+.api-agent-select > .api-icon {
+  position: absolute;
+  top: 50%;
+  right: 8px;
+  transform: translateY(-50%);
+  color: var(--muted);
+  pointer-events: none;
+}
+
+.api-agent-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.api-agent-details {
+  min-width: 0;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.api-agent-details-toggle {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  width: 100%;
+  gap: 8px;
+  padding: 6px 9px;
+  color: var(--bone);
+  text-align: start;
+}
+.api-agent-details-toggle:not(:disabled):hover { background: var(--surface-live); }
+.api-agent-details-toggle[aria-expanded="true"] { border-bottom: 1px solid var(--line); }
+.api-agent-details-chevron { color: var(--you); transition: transform 150ms ease; }
+.api-agent-details-toggle[aria-expanded="true"] .api-agent-details-chevron { transform: rotate(180deg); }
+
+.api-agent-summary {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 1.25;
+}
+
+.api-agent-summary > span {
+  display: grid;
+  grid-template-columns: 16px 5em minmax(0, 1fr);
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-weight: 700;
+}
+.api-agent-summary > span > span:not(.api-icon) { white-space: nowrap; }
+.api-agent-summary .api-icon { color: var(--you); }
+.api-agent-summary strong { color: var(--bone); font-weight: 900; overflow-wrap: anywhere; }
+.api-agent-summary [data-invalid] strong { color: var(--run); }
+.api-agent-budget-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.api-agent-details-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding: 10px;
+  animation: api-agent-details-in 160ms ease-out;
+}
+
+@keyframes api-agent-details-in {
+  from { opacity: 0; transform: translateY(-3px); }
+}
+
+.api-agent-budget {
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.api-agent-budget legend {
+  padding: 0;
+  margin-bottom: 5px;
+  font-size: 13px;
+  font-weight: 900;
+}
+.api-agent-budget-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: start;
+}
+.api-agent-budget-grid .api-agent-field { overflow-wrap: anywhere; }
+.api-agent-budget p,
+.api-agent-field-error,
+.api-agent-details-fields > p { font-size: 12px; }
+.api-agent-settings-form { display: grid; gap: 12px; }
+.api-agent-settings-form > .api-agent-action {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--bg);
+  background: var(--run);
+  border: 1px solid var(--run);
+  font: 14px/1.3 var(--heading-font);
+}
+.api-agent-settings-form > .api-agent-action:not(:disabled):hover { background: var(--bone); }
+.api-agent-feedback { display: flex; align-items: center; gap: 6px; }
+.api-agent-progress-icon { animation: api-agent-spin 1000ms linear infinite; }
+
+@keyframes api-agent-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .api-agent-details-fields,
+  .api-agent-progress-icon { animation: none; }
+  .api-agent-details-chevron { transition: none; }
+}

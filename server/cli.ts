@@ -1,0 +1,83 @@
+#!/usr/bin/env node
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { DEFAULT_WEB_PORT, startWebServer, WEB_HOST } from "./wsServer.js";
+
+const HELP = `使い方: tailii-web [オプション]
+
+  --port <番号>          ポート番号 (0〜65535、既定: ${DEFAULT_WEB_PORT})
+  --static-dir <場所>    静的ファイルの配信ディレクトリ
+  --allow-origin <URL>   許可する WebSocket Origin (複数指定可)
+  --host-cli <場所>      tailii-host CLI の JavaScript ファイル
+  --help, -h             このヘルプを表示
+`;
+
+function parseOptions(args: string[]) {
+  let port = DEFAULT_WEB_PORT;
+  let staticDir = fileURLToPath(new URL("../dist", import.meta.url));
+  let hostCliPath: string | undefined;
+  const allowedOrigins: string[] = [];
+
+  for (let index = 0; index < args.length; index++) {
+    const flag = args[index];
+    if (flag === "--help" || flag === "-h") return;
+    if (flag !== "--port" && flag !== "--static-dir" && flag !== "--allow-origin" && flag !== "--host-cli") {
+      throw new Error("不明なオプションです: " + flag);
+    }
+    const value = args[++index];
+    if (!value || value.startsWith("--")) throw new Error(flag + " の値を指定してください。");
+
+    switch (flag) {
+      case "--port":
+        port = Number(value);
+        if (!/^\d+$/.test(value) || port > 65535) throw new Error("--port は 0〜65535 の整数を指定してください。");
+        break;
+      case "--static-dir":
+        staticDir = resolve(value);
+        break;
+      case "--allow-origin":
+        allowedOrigins.push(value);
+        break;
+      case "--host-cli":
+        hostCliPath = resolve(value);
+        break;
+    }
+  }
+
+  return { port, staticDir, hostCliPath, allowedOrigins };
+}
+
+async function main(): Promise<void> {
+  const options = parseOptions(process.argv.slice(2));
+  if (!options) {
+    process.stdout.write(HELP);
+    return;
+  }
+
+  const server = await startWebServer(options);
+  const address = WEB_HOST + ":" + server.port;
+  console.error("HTTP: http://" + address);
+  console.error("WebSocket: ws://" + address + "/ws");
+  console.error("配信ディレクトリ: " + options.staticDir);
+  console.error("Tailscale で公開: tailscale serve --bg http://" + address);
+
+  function shutdown(): void {
+    void server.close().then(
+      () => { process.exitCode = 0; },
+      (error: unknown) => {
+        console.error("Web サーバーを終了できませんでした: " + (error instanceof Error ? error.message : String(error)));
+        process.exitCode = 1;
+      },
+    ).finally(() => {
+      process.off("SIGINT", shutdown);
+      process.off("SIGTERM", shutdown);
+    });
+  }
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+}
+
+void main().catch((error: unknown) => {
+  console.error("Web サーバーを起動できませんでした: " + (error instanceof Error ? error.message : String(error)));
+  process.exitCode = 1;
+});

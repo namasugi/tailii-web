@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "sfx": {
+    "tap": "sfx/tap.mp3",
+    "receive": "sfx/receive.mp3",
+    "question": "sfx/question.mp3",
+    "error": "sfx/error.mp3",
+    "pose": "sfx/pose.mp3",
+    "pin": "sfx/pin.mp3",
+    "reviewOk": "sfx/reviewOk.mp3",
+    "reviewIssue": "sfx/reviewIssue.mp3",
+    "sheetOpen": "sfx/sheetOpen.mp3",
+    "sheetClose": "sfx/sheetClose.mp3"
+  },
+  "voice": {
+    "ja": {
+      "greet": "voice/ja/greet.mp3",
+      "approval": "voice/ja/approval.mp3",
+      "question": "voice/ja/question.mp3",
+      "complete": "voice/ja/complete.mp3",
+      "error": "voice/ja/error.mp3",
+      "stand": "voice/ja/stand.mp3",
+      "lie": "voice/ja/lie.mp3",
+      "pin": "voice/ja/pin.mp3",
+      "reviewReady": "voice/ja/reviewReady.mp3",
+      "connected": "voice/ja/connected.mp3",
+      "disconnected": "voice/ja/disconnected.mp3",
+      "notice": "voice/ja/notice.mp3"
+    },
+    "en": {
+      "greet": "voice/en/greet.mp3",
+      "approval": "voice/en/approval.mp3",
+      "question": "voice/en/question.mp3",
+      "complete": "voice/en/complete.mp3",
+      "error": "voice/en/error.mp3",
+      "stand": "voice/en/stand.mp3",
+      "lie": "voice/en/lie.mp3",
+      "pin": "voice/en/pin.mp3",
+      "reviewReady": "voice/en/reviewReady.mp3",
+      "connected": "voice/en/connected.mp3",
+      "disconnected": "voice/en/disconnected.mp3",
+      "notice": "voice/en/notice.mp3"
+    }
+  }
+}

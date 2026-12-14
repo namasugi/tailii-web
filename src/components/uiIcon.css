@@ -1,0 +1,56 @@
+.ui-icon {
+  display: inline-block;
+  flex: none;
+  vertical-align: middle;
+}
+
+.ui-wave {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 14px;
+  width: 16px;
+  flex: none;
+}
+.ui-wave i {
+  display: block;
+  width: 2.5px;
+  height: 30%;
+  background: currentColor;
+  transform-origin: bottom;
+  transition: height 160ms ease-out, opacity 160ms ease-out;
+  opacity: .55;
+}
+.ui-wave[data-active="true"] i {
+  opacity: 1;
+  animation: ui-wave-bar 780ms cubic-bezier(.4, 0, .2, 1) infinite alternate;
+}
+.ui-wave[data-active="true"] i:nth-child(1) { height: 70%; animation-delay: 0ms; }
+.ui-wave[data-active="true"] i:nth-child(2) { height: 100%; animation-delay: 140ms; }
+.ui-wave[data-active="true"] i:nth-child(3) { height: 55%; animation-delay: 280ms; }
+.ui-wave[data-active="true"] i:nth-child(4) { height: 85%; animation-delay: 90ms; }
+
+@keyframes ui-wave-bar {
+  0% { transform: scaleY(.32); }
+  50% { transform: scaleY(1); }
+  100% { transform: scaleY(.52); }
+}
+
+.ui-spinner {
+  display: inline-block;
+  flex: none;
+  width: var(--ui-spin-size, 20px);
+  height: var(--ui-spin-size, 20px);
+  border: 2px solid color-mix(in srgb, currentColor 22%, transparent);
+  border-top-color: currentColor;
+  border-radius: 50%;
+  animation: ui-spin 720ms linear infinite;
+}
+@keyframes ui-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-wave[data-active="true"] i,
+  .ui-spinner { animation: none; }
+}

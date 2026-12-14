@@ -1,0 +1,31 @@
+.review-auto {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 6px;
+  font-size: 13px;
+  line-height: 1.2;
+  font-weight: 900;
+  white-space: nowrap;
+}
+.review-switch {
+  position: relative;
+  display: block;
+  flex: none;
+  width: 35px;
+  height: 20px;
+  border: 1px solid var(--idle);
+  border-radius: 20px;
+  background: var(--surface-live);
+}
+.review-switch::after {
+  position: absolute;
+  inset: 3px auto 3px 3px;
+  width: 12px;
+  border-radius: 50%;
+  background: var(--bone);
+  content: "";
+}
+.review-auto[aria-checked="true"] .review-switch { border-color: var(--you); background: var(--you); color: var(--bg); }
+.review-auto[aria-checked="true"] .review-switch::after { inset-inline: auto 3px; }

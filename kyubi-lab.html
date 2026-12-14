@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#0a0908">
+    <title>九尾の動作確認 | Tailii</title>
+  </head>
+  <body>
+    <header class="masthead">
+      <a class="wordmark" href="/" aria-label="Tailii Web に戻る">Tailii</a>
+      <h1>九尾の動作確認</h1>
+    </header>
+    <main class="workspace">
+      <section class="previews" aria-label="九尾の姿勢の比較">
+        <figure class="pose" data-pose="stand" data-mode="loading">
+          <figcaption><h2>立ち姿</h2><span data-status role="status">読み込み中</span></figcaption>
+          <div class="pose-stage">
+            <div class="pose-art" role="img" aria-label="立ち姿の九尾">
+              <img src="/kyubi/standing.png" alt="" width="864" height="1152" draggable="false">
+              <canvas aria-hidden="true"></canvas>
+            </div>
+          </div>
+        </figure>
+        <figure class="pose" data-pose="lie" data-mode="loading">
+          <figcaption><h2>寝そべり</h2><span data-status role="status">読み込み中</span></figcaption>
+          <div class="pose-stage">
+            <div class="pose-art" role="img" aria-label="寝そべる九尾">
+              <img src="/kyubi/lying.png" alt="" width="748" height="943" draggable="false">
+              <canvas aria-hidden="true"></canvas>
+            </div>
+          </div>
+        </figure>
+      </section>
+
+      <div class="controls">
+        <section class="control-section" aria-labelledby="expression-title">
+          <h2 id="expression-title">表情</h2>
+          <div class="expressions" aria-labelledby="expression-title" role="group">
+            <button type="button" data-expression="jito" aria-pressed="true">ジト目</button>
+            <button type="button" data-expression="call" aria-pressed="false">呼びかけ</button>
+            <button type="button" data-expression="smug" aria-pressed="false">得意げ</button>
+            <button type="button" data-expression="smile" aria-pressed="false">笑顔</button>
+            <button type="button" data-expression="surprise" aria-pressed="false">驚き</button>
+            <button type="button" data-expression="blink" aria-pressed="false">目を閉じる</button>
+          </div>
+        </section>
+
+        <section class="control-section" aria-labelledby="look-title">
+          <div class="control-heading">
+            <h2 id="look-title">視線と顔の向き</h2>
+            <button id="look-center" class="secondary" type="button">正面</button>
+          </div>
+          <div id="look-pad" class="look-pad" tabindex="0" role="group" aria-labelledby="look-title" aria-describedby="look-help look-value">
+            <span class="look-pointer" aria-hidden="true"></span>
+          </div>
+          <div class="look-footer">
+            <p id="look-help">ドラッグ・矢印キーで調整</p>
+            <span id="look-value">X 0.00　Y 0.00</span>
+          </div>
+        </section>
+
+        <section class="control-section adjustments" aria-label="口と照明の調整">
+          <div class="adjustment">
+            <label for="mouth">口の開き</label>
+            <span id="mouth-value">表情に連動</span>
+            <input id="mouth" type="range" min="-1" max="100" value="-1" aria-valuetext="表情に連動">
+          </div>
+          <div class="adjustment">
+            <label for="tint">照明</label>
+            <span id="tint-value">中立</span>
+            <input id="tint" type="range" min="-100" max="100" value="0" aria-valuetext="中立">
+          </div>
+        </section>
+
+        <section class="control-section local-audio" aria-labelledby="audio-title">
+          <div class="control-heading">
+            <h2 id="audio-title">音声に同期</h2>
+            <label class="file-picker">
+              音声を選ぶ
+              <input id="audio-file" type="file" accept="audio/*,.wav,.m4a,.aac,.flac,.ogg,.opus,.mp3" aria-label="音声ファイルを選ぶ">
+            </label>
+          </div>
+          <p id="audio-status" role="status">音声はこの端末内で再生します。</p>
+          <div id="audio-transport" class="transport" hidden>
+            <button id="audio-play" type="button">再生</button>
+            <button id="audio-stop" type="button" disabled>停止</button>
+            <button id="audio-clear" type="button">取り外す</button>
+          </div>
+          <div id="audio-meter" class="audio-meter" aria-hidden="true" hidden><span></span></div>
+        </section>
+      </div>
+    </main>
+    <script type="module" src="/src/kyubi/lab/index.ts"></script>
+  </body>
+</html>

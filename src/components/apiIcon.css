@@ -1,0 +1,16 @@
+.api-icon {
+  display: inline-block;
+  flex: none;
+  width: var(--api-icon-size);
+  height: var(--api-icon-size);
+  vertical-align: middle;
+  background: currentColor;
+  -webkit-mask: var(--api-icon) center / contain no-repeat;
+  mask: var(--api-icon) center / contain no-repeat;
+}
+
+@media (forced-colors: active) {
+  .api-icon { forced-color-adjust: none; color: CanvasText; }
+  button .api-icon { color: ButtonText; }
+  button:disabled .api-icon { color: GrayText; }
+}

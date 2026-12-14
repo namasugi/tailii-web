@@ -1,0 +1,923 @@
+import { createSignal } from "solid-js";
+import { t } from "../i18n/locale";
+import { uploadChatFile, type ChatInlineImage } from "../domain/chatAttachments";
+import { ChatTimeline, type ChatRow } from "../domain/chatTimeline";
+import { apiAgentError, initialApiAgentConfig, matchesApiAgentStatus } from "../domain/apiAgent";
+import type { ApiAgentRouteSwitchResult, ApiAgentRouteSwitchWork } from "../domain/apiAgentHandoff";
+import { isHandoffConversationId } from "../protocol/apiAgentHandoff";
+import { newSessionName, startNewSession } from "../domain/newSession";
+import type { SessionListItem } from "../domain/sessionFilters";
+import { validApiAgentConfig, type ApiAgentConfig, type ApiAgentStatus } from "../protocol/apiAgentWire";
+import type { ControlMessage, Decision, MessageOf, QuestionAnswer, SessionInfo } from "../protocol/messages";
+import { WireRequestError, type WsClient } from "../protocol/wsClient";
+import { createReviewStore, visibleChatText, type ReviewOptions } from "./reviewStore";
+import { createSessionSettingsStore } from "./sessionSettingsStore";
+
+type Approval = MessageOf<"approval_request">;
+type Prompt = MessageOf<"question_prompt">;
+type ChatLink = "offline" | "connecting" | "ready" | "stopped" | "failed";
+type Anchor = Pick<MessageOf<"history_page_request">, "beforeStreamId" | "beforeToolId">;
+type Conversation = {
+  item: SessionListItem;
+  timeline: ChatTimeline;
+  session?: string;
+  resumeName?: string;
+  anchor?: Anchor;
+  checkpoint?: number;
+  expectedId?: string;
+  attached: boolean;
+  demoPage: number;
+};
+
+const pageSize = 30;
+const replayOverlapMs = 5_000;
+
+export function createChatStore(socket: () => WsClient | undefined, version: () => number,
+  isDemo: () => boolean, register: (item: SessionListItem) => void,
+  demoClearPending: (item: SessionListItem, id: string, kind: "approval" | "question") => void,
+  reviewOptions: ReviewOptions = {}, onDemoApiStatus?: (status: ApiAgentStatus) => void) {
+  let current: Conversation | undefined;
+  let heldEvents: ControlMessage[] | undefined;
+  let attaching = false;
+  let generation = 0;
+  let resolvingReview: Conversation | undefined;
+  let inFlightSend: { conversation: Conversation } | undefined;
+  let inFlightApiAction: { conversation: Conversation } | undefined;
+  let previewSequence = -1;
+  let cliProcessing: boolean | undefined;
+  let latestApiStatus: ApiAgentStatus | undefined;
+  let pendingApiConfig: { config: ApiAgentConfig; confirm: (ok: boolean) => void } | undefined;
+  let restoredToken = 0;
+  const clearedPendingIds = new Set<string>();
+  let routeSwitch: { conversation: Conversation; lostRuntime: boolean } | undefined;
+  const demoConversations = new Map<string, Conversation>();
+  const demoApiStatuses = new Map<string, ApiAgentStatus>();
+  const [rows, setRows] = createSignal<ChatRow[]>([]);
+  const [link, setLink] = createSignal<ChatLink>("offline");
+  const [hasMore, setHasMore] = createSignal(false);
+  const [loadingMore, setLoadingMore] = createSignal(false);
+  const [sending, setSending] = createSignal(false);
+  const [answering, setAnswering] = createSignal<string>();
+  const [deciding, setDeciding] = createSignal<string>();
+  const [approvals, setApprovals] = createSignal<Approval[]>([]);
+  const [question, setQuestion] = createSignal<Prompt>();
+  const [preview, setPreview] = createSignal<MessageOf<"pane_preview">>();
+  const [previewFresh, setPreviewFresh] = createSignal(false);
+  const [apiStatus, setApiStatus] = createSignal<ApiAgentStatus>();
+  const [apiStatusFresh, setApiStatusFresh] = createSignal(false);
+  const [apiPreparation, setApiPreparation] = createSignal<string>();
+  const [apiConfiguring, setApiConfiguring] = createSignal(false);
+  const [apiAction, setApiAction] = createSignal<"interrupt" | "sendNow">();
+  const [apiRestore, setApiRestore] = createSignal<{ token: number; texts: string[] }>();
+  const [switchingRoute, setSwitchingRoute] = createSignal(false);
+  const [error, setError] = createSignal<string>();
+  const [outcome, setOutcome] = createSignal<string>();
+  const settings = createSessionSettingsStore(socket, version, () => link() === "ready", send, reviewOptions);
+  const review = createReviewStore(socket, version, isDemo, () => link() === "ready", send, (_text, deck) => {
+    if (!current || !deck.result) return;
+    current.timeline.recordReview({
+      deckId: deck.deckId, cards: deck.cards.map(({ id, title }) => ({ id, title })), result: deck.result,
+    });
+    publish(current);
+  }, reviewOptions);
+
+  let publishRaf: number | undefined;
+  let pendingPublishConversation: Conversation | undefined;
+  let batchingTimeline = false;
+  let batchDirty = false;
+
+  function publishNow(conversation: Conversation): void {
+    if (publishRaf !== undefined) {
+      cancelAnimationFrame(publishRaf);
+      publishRaf = undefined;
+    }
+    pendingPublishConversation = undefined;
+    setRows(conversation.timeline.list().map(row => {
+      if (row.kind !== "text" || row.role !== "user") return row;
+      const text = visibleChatText(row.text);
+      return text === row.text ? row : { ...row, text };
+    }));
+  }
+
+  function publish(conversation: Conversation, defer = false): void {
+    if (!defer || typeof requestAnimationFrame !== "function") {
+      publishNow(conversation);
+      return;
+    }
+    pendingPublishConversation = conversation;
+    if (publishRaf !== undefined) return;
+    publishRaf = requestAnimationFrame(() => {
+      publishRaf = undefined;
+      const target = pendingPublishConversation;
+      pendingPublishConversation = undefined;
+      if (target && target === current) publishNow(target);
+    });
+  }
+
+  function clearLiveEvidence(): void {
+    previewSequence = -1;
+    cliProcessing = undefined;
+    setPreviewFresh(false);
+    setApiStatusFresh(false);
+    setApiPreparation(undefined);
+    setApiAction(undefined);
+    inFlightApiAction = undefined;
+    pendingApiConfig?.confirm(false);
+    pendingApiConfig = undefined;
+    setApiConfiguring(false);
+    clearedPendingIds.clear();
+  }
+
+  function leave(): void {
+    if (publishRaf !== undefined) {
+      cancelAnimationFrame(publishRaf);
+      publishRaf = undefined;
+    }
+    pendingPublishConversation = undefined;
+    const conversation = current;
+    const client = socket();
+    current = undefined;
+    routeSwitch = undefined;
+    setSwitchingRoute(false);
+    heldEvents = undefined;
+    attaching = false;
+    generation++;
+    if (conversation?.session && client) idle(client, conversation.session);
+    review.reset();
+    settings.leave();
+    setLink("offline");
+    setRows([]);
+    setHasMore(false);
+    setLoadingMore(false);
+    setPreview(undefined);
+    clearLiveEvidence();
+    latestApiStatus = undefined;
+    setApiStatus(undefined);
+    setApiRestore(undefined);
+    setApprovals([]);
+    setQuestion(undefined);
+    setSending(false);
+    setAnswering(undefined);
+    setDeciding(undefined);
+    setError(undefined);
+    setOutcome(undefined);
+  }
+
+  function idle(client: WsClient, name: string): void {
+    try { client.send({ type: "session_idle_hint", v: version(), id: client.makeId(), name }); }
+    catch { /* 切断時はホストが購読を回収する。 */ }
+  }
+
+  function message(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
+  }
+
+  function disconnected(): void {
+    review.disconnected();
+    settings.disconnected();
+    generation++;
+    heldEvents = undefined;
+    attaching = false;
+    if (current) {
+      current.attached = false;
+      current.timeline.resetPartialStreams();
+      publish(current);
+    }
+    setLink("offline");
+    setLoadingMore(false);
+    clearLiveEvidence();
+    setApprovals([]);
+    setQuestion(undefined);
+    setAnswering(undefined);
+    setDeciding(undefined);
+  }
+
+  function syncRuntime(item: SessionListItem): void {
+    const conversation = current;
+    if (!conversation || routeSwitch || conversation.item.key !== item.key
+      || (conversation.session === item.sessionName && conversation.item.api === item.api)) return;
+    const client = socket();
+    if (conversation.session && client) idle(client, conversation.session);
+    disconnected();
+    if (conversation.item.api !== item.api) {
+      latestApiStatus = undefined;
+      setApiStatus(undefined);
+      setApiRestore(undefined);
+      setPreview(undefined);
+    }
+    conversation.session = item.sessionName;
+    conversation.resumeName = undefined;
+    conversation.item = item;
+    settings.select(item, isDemo());
+    void attach();
+  }
+
+  async function findRuntime(client: WsClient, name: string, attachId: string | undefined, valid: () => boolean): Promise<SessionInfo | undefined> {
+    let cursor: string | undefined;
+    const seen = new Set<string>();
+    do {
+      const reply = await client.request({ type: "session_list_request", v: version(), id: client.makeId(),
+        ...(attachId ? { webAttachId: attachId } : {}), limit: 256, ...(cursor ? { cursor } : {}) }, undefined,
+      { accept: value => value.type === "session_list_response" });
+      if (!valid() || reply.type !== "session_list_response") return;
+      const runtime = reply.sessions.find(row => row.name === name);
+      if (runtime) return runtime;
+      cursor = reply.nextCursor;
+      if (cursor) {
+        if (seen.has(cursor)) return;
+        seen.add(cursor);
+      }
+    } while (cursor);
+    return undefined;
+  }
+
+  async function attach(explicit = false, resumeApiConfig?: ApiAgentConfig): Promise<true | undefined> {
+    const conversation = current;
+    const client = socket();
+    if (!conversation || !client || attaching) return;
+    if (!conversation.session && !explicit) {
+      void review.refresh();
+      setLink("stopped");
+      return;
+    }
+    const epoch = ++generation;
+    const valid = () => current === conversation && generation === epoch && socket() === client;
+    attaching = true;
+    setError(undefined);
+    setLink("connecting");
+    try {
+      if (conversation.item.api && explicit && resumeApiConfig) {
+        conversation.resumeName ??= conversation.session ?? newSessionName();
+        const item = await startNewSession({ socket: client, version: version() }, {
+          cwd: conversation.item.cwd, agent: "claude", apiAgent: resumeApiConfig,
+        }, conversation.resumeName, {
+          resumeSessionId: conversation.item.sessionId, current: valid,
+          reportPreparation: text => { if (valid()) setApiPreparation(text); },
+        });
+        if (!valid()) return;
+        conversation.session = item.sessionName;
+        conversation.item = { ...conversation.item, sessionName: item.sessionName, cwd: item.cwd, live: true };
+        register(conversation.item);
+        setApiPreparation(undefined);
+      } else if (!conversation.session) {
+        if (conversation.item.api || conversation.item.peerLive) {
+          setLink("stopped");
+          return;
+        }
+        conversation.resumeName ??= newSessionName();
+        const reply = await client.request({ type: "session_start", v: version(), id: client.makeId(),
+          cwd: conversation.item.cwd, name: conversation.resumeName, resumeSessionId: conversation.item.sessionId,
+          agentType: conversation.item.agent, peerCheck: true, deferSubscribe: true }, 60_000, {
+          accept: value => value.type === "session_list_response" || value.type === "session_peer_conflict",
+        });
+        if (!valid()) return;
+        if (reply.type === "session_peer_conflict") {
+          throw new Error(reply.reason || t("この会話は別の場所で開いています。", "This conversation is open in another location."));
+        }
+        if (reply.type !== "session_list_response") return;
+        const runtime = reply.sessions.find(row => row.alive && row.name === (reply.adoptedName ?? conversation.resumeName));
+        const identity = runtime && (runtime.providerSessionId ?? runtime.claudeSessionId);
+        if (!runtime || runtime.executionRoute === "api" || identity !== conversation.item.sessionId
+          || (runtime.agent ?? "claude") !== conversation.item.agent) {
+          throw new Error(t("再開した会話の識別子を確認できませんでした。", "Could not verify the resumed conversation identifier."));
+        }
+        conversation.session = runtime.name;
+        conversation.item = { ...conversation.item, sessionName: runtime.name, cwd: runtime.cwd, live: true };
+        register(conversation.item);
+      } else if (!explicit || conversation.item.api) {
+        const reply = await client.request({ type: "session_alive_query", v: version(), id: client.makeId(),
+          name: conversation.session }, undefined, { accept: value => value.type === "session_alive_query_result" });
+        if (!valid()) return;
+        if (reply.type !== "session_alive_query_result" || reply.name !== conversation.session || reply.alive !== true) {
+          setLink(reply.type === "session_alive_query_result" && reply.alive === false ? "stopped" : "failed");
+          if (reply.type !== "session_alive_query_result" || reply.alive !== false) {
+            setError(t("ホストで会話の稼働を確認できませんでした。", "Could not verify whether the conversation is running on the host."));
+          }
+          return;
+        }
+      }
+
+      const name = conversation.session;
+      if (!name) throw new Error(t("接続した会話の識別子を確認できませんでした。", "Could not verify the connected conversation identifier."));
+      const previousCheckpoint = conversation.checkpoint;
+      let newest: MessageOf<"history_page_response"> | undefined;
+      if (conversation.item.agent !== "agy" && previousCheckpoint === undefined) {
+        const reply = await client.request({ type: "history_page_request", v: version(), id: client.makeId(), name, limit: pageSize },
+          undefined, { accept: value => value.type === "history_page_response" }).catch(() => undefined);
+        if (!valid()) return;
+        if (reply?.type === "history_page_response") newest = reply;
+      }
+
+      const cutoff = previousCheckpoint ?? newest?.hostNowMs;
+      const expectIdentity = conversation.expectedId ?? (conversation.item.sessionId === name ? undefined : conversation.item.sessionId);
+      const attachId = client.makeId();
+      const reply = await client.request({ type: "session_reattach", v: version(), id: attachId, name,
+        webAgent: conversation.item.agent, ...(expectIdentity ? { webConversationId: expectIdentity } : {}),
+        ...(conversation.item.api ? { webExecutionRoute: "api" } : {}),
+        ...(cutoff === undefined ? {} : { newerThanMs: Math.max(0, cutoff - replayOverlapMs) }),
+      }, 60_000, {
+        accept: value => value.type === "session_list_response",
+        onResponse(value) {
+          if (!valid() || value.type !== "session_list_response") return;
+          const runtime = value.sessions.find(row => row.name === name && row.alive);
+          if (runtime) heldEvents = [];
+        },
+      });
+      if (!valid()) return;
+      const attached = reply.type === "session_list_response" ? reply.sessions.find(row => row.name === name && row.alive) : undefined;
+      const wrongRuntime = () => new Error(t("接続した会話の識別子を確認できませんでした。", "Could not verify the connected conversation identifier."));
+      const attachedId = attached?.providerSessionId ?? attached?.claudeSessionId;
+      if (!attached || (expectIdentity && attachedId !== undefined && attachedId !== expectIdentity)
+          || (attached.executionRoute === "api" && !conversation.item.api)
+          || (attached.agent !== undefined && attached.agent !== conversation.item.agent)) throw wrongRuntime();
+      // tmux / herdr の生存中 reattach は名前・cwd・alive・backend だけを返す。
+      // 省略時は識別子つきの一覧を読み、ACK 後のライブ行も確認するまで表示しない。
+      const needsProof = attachedId === undefined && (expectIdentity !== undefined || attached.agent === undefined)
+        || attached.agent === undefined && conversation.item.agent !== "claude"
+        || conversation.item.api && attached.executionRoute !== "api";
+      const runtime = needsProof ? await findRuntime(client, name, attachId, valid) : attached;
+      if (!valid()) return;
+      const verifiedId = runtime?.providerSessionId ?? runtime?.claudeSessionId;
+      if (!runtime?.alive || (runtime.executionRoute === "api") !== conversation.item.api
+        || (runtime.agent ?? "claude") !== conversation.item.agent || (expectIdentity && verifiedId !== expectIdentity)) {
+        throw wrongRuntime();
+      }
+      conversation.expectedId = verifiedId;
+      if (newest) {
+        conversation.anchor = conversation.timeline.addPage(newest.lines, "recent");
+        conversation.checkpoint = newest.hostNowMs;
+        setHasMore(newest.hasMore && !!conversation.anchor);
+        publish(conversation);
+      }
+      conversation.attached = true;
+      setLink("ready");
+      settings.attached(name);
+      void review.refresh(name, verifiedId);
+      const events = heldEvents;
+      heldEvents = undefined;
+      batchingTimeline = true;
+      batchDirty = false;
+      try {
+        for (const event of events ?? []) receive(event);
+      } finally {
+        batchingTimeline = false;
+      }
+      if (batchDirty) {
+        batchDirty = false;
+        publish(conversation);
+      }
+      return true;
+    } catch (error) {
+      if (!valid()) return;
+      heldEvents = undefined;
+      conversation.attached = false;
+      if (conversation.session) idle(client, conversation.session);
+      const stopped = resumeApiConfig !== undefined || error instanceof WireRequestError && error.code === "api_agent_stopped";
+      setLink(stopped ? "stopped" : "failed");
+      setError(message(error));
+    } finally {
+      if (valid()) { attaching = false; setApiPreparation(undefined); }
+    }
+  }
+
+  function demoOutput(conversation: Conversation, id: string, role: "user" | "assistant" | "system", text: string): void {
+    conversation.timeline.receive({ type: "chat_output", v: 2, streamId: id, role, text, eof: true });
+  }
+
+  function rememberDemoApiConfig(item: SessionListItem, config: ApiAgentConfig): void {
+    const { model, permissionMode, budget, effort } = config;
+    demoApiStatuses.set(item.key, {
+      type: "api_agent_status", v: 2, session: item.sessionName ?? item.sessionId,
+      state: "idle", model, permissionMode, budget, effort, usage: { totalUsd: 0, turns: 0, unconfirmedTurns: 0 }, queued: 0,
+    });
+  }
+
+  function seedDemoApiStatus(item: SessionListItem, status: ApiAgentStatus): void {
+    demoApiStatuses.set(item.key, status);
+  }
+
+  function open(item: SessionListItem, waiting?: { id: string; kind: "approval" | "question"; tool?: string; summary: string },
+    demoFrame?: MessageOf<"pane_preview">): void {
+    if (current?.item.key === item.key) return;
+    leave();
+    current = { item, session: item.sessionName, timeline: new ChatTimeline(), attached: false, demoPage: 0 };
+    settings.select(item, isDemo());
+    review.select(item);
+    if (!isDemo()) {
+      if (socket()) void attach();
+      return;
+    }
+    const cached = demoConversations.get(item.key);
+    if (cached) current = cached;
+    else {
+      demoConversations.set(item.key, current);
+      if (item.lastMessage) {
+        demoOutput(current, "demo-user", "user", item.title);
+        demoOutput(current, "demo-reply", "assistant", item.lastMessage);
+        current.demoPage = 1;
+      }
+    }
+    if (item.api) {
+      if (!demoApiStatuses.has(item.key)) rememberDemoApiConfig(item, initialApiAgentConfig);
+      const state = demoApiStatuses.get(item.key);
+      if (state) updateApiStatus(state);
+    } else if (demoFrame) {
+      setPreview(demoFrame);
+      setPreviewFresh(true);
+    }
+    if (waiting?.kind === "approval") setApprovals([{ type: "approval_request", v: 2, id: waiting.id,
+      session: item.sessionName ?? item.sessionId, tool: waiting.tool ?? t("ツール", "Tool"), summary: waiting.summary, cwd: item.cwd }]);
+    if (waiting?.kind === "question") setQuestion({ type: "question_prompt", v: 2, id: waiting.id,
+      questions: [{ header: t("確認", "Confirm"), question: waiting.summary, multiSelect: false,
+        options: [{ label: t("作成順", "Created"), description: "" }, { label: t("名前順", "Name"), description: "" }] }] });
+    setHasMore(current.demoPage === 1);
+    setLink("ready");
+    publish(current);
+  }
+
+  async function older(): Promise<void> {
+    const conversation = current;
+    if (!conversation || loadingMore() || !hasMore()) return;
+    if (isDemo()) {
+      const lines: ControlMessage[] = [
+        { type: "chat_output", v: 2, streamId: "demo-earlier-user", role: "user",
+          text: t("ここまでの作業を確認して。", "Please review the work so far."), eof: true },
+        { type: "chat_output", v: 2, streamId: "demo-earlier-reply", role: "assistant",
+          text: t("作業の記録を確認しました。続きの判断を待っています。", "I reviewed the work log and am waiting for your next decision."), eof: true },
+      ];
+      conversation.timeline.addPage(lines.map(line => JSON.stringify(line)), "older");
+      conversation.demoPage = 2;
+      setHasMore(false);
+      publish(conversation);
+      return;
+    }
+    const name = conversation.session;
+    const client = socket();
+    if (!client || !name || !conversation.anchor) return;
+    const epoch = generation;
+    setLoadingMore(true);
+    setError(undefined);
+    try {
+      const reply = await client.request({ type: "history_page_request", v: version(), id: client.makeId(), name,
+        limit: pageSize, ...conversation.anchor }, 25_000, { accept: value => value.type === "history_page_response" });
+      if (current !== conversation || generation !== epoch || reply.type !== "history_page_response") return;
+      if (reply.anchorMissing) {
+        throw new Error(t("読み込みの続きが見つかりません。会話を開き直してください。", "Could not find the continuation point. Please reopen the conversation."));
+      }
+      const anchor = conversation.timeline.addPage(reply.lines, "older");
+      setHasMore(reply.hasMore && !!anchor && JSON.stringify(anchor) !== JSON.stringify(conversation.anchor));
+      conversation.anchor = anchor;
+      publish(conversation);
+    } catch (error) {
+      if (current === conversation && generation === epoch) setError(message(error));
+    } finally {
+      if (current === conversation && generation === epoch) setLoadingMore(false);
+    }
+  }
+
+  async function receiveReviewChange(event: MessageOf<"review_cards_changed">): Promise<void> {
+    const conversation = current;
+    if (!conversation || !review.supported()) return;
+    review.changed(event);
+    // Codex の新規会話では最初の発話まで runtime 名しかない。登録通知を機に
+    // ホストの生存一覧で会話IDを確かめ、確定後の組を取り直す。
+    if (conversation.expectedId || conversation.item.sessionId !== conversation.session
+      || event.conversation !== conversation.session || resolvingReview === conversation) return;
+    const client = socket();
+    if (!client) return;
+    const epoch = generation;
+    const valid = () => current === conversation && generation === epoch && socket() === client;
+    resolvingReview = conversation;
+    try {
+      const runtime = await findRuntime(client, event.conversation, undefined, valid);
+      const providerId = runtime?.providerSessionId ?? runtime?.claudeSessionId;
+      if (!valid() || !runtime?.alive || (runtime.agent ?? "claude") !== conversation.item.agent
+        || providerId !== event.conversationId) return;
+      conversation.expectedId = providerId;
+      await review.refresh(runtime.name, providerId);
+    } catch { /* 未確定なら次の登録通知や再接続で取り直す。 */ }
+    finally {
+      if (resolvingReview === conversation) resolvingReview = undefined;
+    }
+  }
+
+  function receive(event: ControlMessage): void {
+    if (event.type === "review_cards_changed") {
+      void receiveReviewChange(event);
+      return;
+    }
+    const conversation = current;
+    if (!conversation) return;
+    const session = conversation.session;
+    if ("session" in event && event.session !== session) return;
+    if (event.type === "session_processing_state" && !conversation.item.api) {
+      cliProcessing = event.active;
+      if (!event.active) {
+        setPreview(undefined);
+        setPreviewFresh(false);
+      }
+      return;
+    }
+    if (!conversation.attached) {
+      switch (event.type) {
+        case "chat_output": case "chat_stream_alias": case "tool_activity": case "image_available": case "pane_preview": case "api_agent_status":
+        case "session_liveness_event": case "question_prompt": case "question_dismiss": case "remote_pending_cleared":
+        case "approval_request": case "web_approval_closed":
+        case "codex_confirmed_permissions":
+          heldEvents?.push(event);
+      }
+      return;
+    }
+    settings.receive(event);
+    switch (event.type) {
+      case "pane_preview":
+        if (!conversation.item.api && event.seq >= previewSequence) {
+          previewSequence = event.seq;
+          if (event.active && cliProcessing === false) break;
+          setPreview(event);
+          setPreviewFresh(true);
+        }
+        break;
+      case "api_agent_status":
+        if (conversation.item.api) updateApiStatus(event);
+        break;
+      case "session_liveness_event":
+        if (!event.alive) {
+          if (routeSwitch?.conversation === conversation) {
+            routeSwitch.lostRuntime = true;
+            return;
+          }
+          disconnected();
+          setLink("stopped");
+          const client = socket();
+          if (client && session) idle(client, session);
+        }
+        break;
+      case "approval_request":
+        if (!clearedPendingIds.has(event.id)) setApprovals(items => items.some(item => item.id === event.id) ? items : [...items, event]);
+        break;
+      case "web_approval_closed":
+        setApprovals([]);
+        break;
+      case "question_prompt":
+        if (!clearedPendingIds.has(event.id) && question()?.id !== event.id) setQuestion(event);
+        break;
+      case "question_dismiss":
+        notePendingClear(event.id);
+        if (question()?.id === event.id) setQuestion(undefined);
+        break;
+      case "remote_pending_cleared":
+        notePendingClear(event.id);
+        if (event.kind === "question" && question()?.id === event.id) setQuestion(undefined);
+        if (event.kind === "approval") setApprovals(items => items.filter(item => item.id !== event.id));
+        break;
+      default:
+        if (conversation.timeline.receive(event)) {
+          if (batchingTimeline) batchDirty = true;
+          else publish(conversation, event.type === "chat_output" && !event.eof);
+        }
+    }
+  }
+
+  function notePendingClear(id: string): void {
+    clearedPendingIds.add(id);
+    if (clearedPendingIds.size > 256) clearedPendingIds.delete(clearedPendingIds.values().next().value!);
+  }
+
+  function updateApiStatus(status: ApiAgentStatus): void {
+    if (status.state === "idle" && latestApiStatus?.state !== "idle") {
+      setApprovals([]);
+      setQuestion(undefined);
+    }
+    latestApiStatus = status;
+    setApiStatus(status);
+    setApiStatusFresh(true);
+    if (status.restoredTexts?.length) setApiRestore({ token: ++restoredToken, texts: status.restoredTexts });
+    if (pendingApiConfig && matchesApiAgentStatus(pendingApiConfig.config, status)) pendingApiConfig.confirm(true);
+    if (isDemo()) onDemoApiStatus?.(status);
+  }
+
+  async function uploadAttachment(
+    file: File, isImage: boolean, signal: AbortSignal, onProgress?: (ratio: number) => void,
+  ): Promise<string> {
+    if (isDemo()) {
+      onProgress?.(1);
+      const safe = (file.name || (isImage ? "image.jpg" : "file")).replace(/[^A-Za-z0-9._-]/g, "_") || "file";
+      const token = newSessionName().slice(-8);
+      return isImage ? `/Users/demo/.tailii/uploads/img-${token}.jpg` : `/Users/demo/.tailii/uploads/up-${token}-${safe}`;
+    }
+    const client = socket();
+    if (!client) throw new Error(t("ホストに接続していません。", "Not connected to host."));
+    return uploadChatFile(client, version(), file, isImage, signal, onProgress);
+  }
+
+  async function send(text: string, forReview?: "manual", options?: { images?: ChatInlineImage[] }): Promise<boolean> {
+    const conversation = current;
+    const images = options?.images?.length ? options.images : undefined;
+    if (!conversation || (!text.trim() && !images) || inFlightSend?.conversation === conversation
+      || link() !== "ready" || pendingApiConfig || routeSwitch) return false;
+    if (conversation.item.api && (!apiStatusFresh() || !latestApiStatus || latestApiStatus.state === "stopping")) return false;
+    setError(undefined);
+    setOutcome(undefined);
+    if (isDemo()) {
+      const id = newSessionName();
+      if (conversation.item.api && latestApiStatus) {
+        const state = latestApiStatus;
+        const done: ApiAgentStatus = { ...state, state: "idle", outcome: "success", progress: undefined,
+          usage: { ...state.usage, turns: state.usage.turns + 1 } };
+        demoApiStatuses.set(conversation.item.key, done);
+        updateApiStatus(done);
+      }
+      demoOutput(conversation, `demo-user-${id}`, "user", text);
+      demoOutput(conversation, `demo-reply-${id}`, "assistant", t("受け取りました。デモモードの返信です。", "Received. This is a demo mode reply."));
+      review.completeDemoTurn(forReview);
+      publish(conversation);
+      return true;
+    }
+    const client = socket();
+    const session = conversation.session;
+    if (!client || !session || !conversation.attached) return false;
+    const operation = { conversation };
+    inFlightSend = operation;
+    setSending(true);
+    const v = version();
+    const fields = { id: client.makeId(), v, session, text: review.wireText(text, forReview) };
+    const clientId = newSessionName();
+    const agent = conversation.item.agent;
+    const expectedRoute = agent === "claude" && !conversation.item.peerLive && isHandoffConversationId(conversation.item.sessionId)
+      ? { expectedConversationId: conversation.item.sessionId, expectedExecutionRoute: conversation.item.api ? "api" as const : "terminal" as const } : {};
+    const request = agent === "codex" ? { ...fields, type: "codex_turn_start" as const, clientUserMessageId: clientId, ...settings.codexTurn() }
+      : agent === "agy" ? { ...fields, type: "agy_turn_start" as const, clientUserMessageId: clientId, ...(images ? { images } : {}) }
+        : { ...fields, ...expectedRoute, type: "chat_send" as const, clientMessageId: clientId };
+    try {
+      const reply = await client.request(request, 95_000, { accept: value => value.type === `${request.type}_result`
+        && (value.type !== "agy_turn_start_result" || value.session === session) });
+      if (current !== conversation) return false;
+      if (reply.type !== "chat_send_result" && reply.type !== "codex_turn_start_result" && reply.type !== "agy_turn_start_result") return false;
+      if (reply.status === "failed") {
+        setError(reply.error === "execution_route_changed" || reply.error === "execution_route_changing"
+          ? t("会話の実行経路が変わりました。会話を開き直してください。", "The conversation execution route changed. Please reopen the conversation.")
+          : reply.error || t("送信できませんでした。", "Could not send message."));
+        return false;
+      }
+      return true;
+    } catch (error) {
+      if (current === conversation) {
+        setError(t(
+          `${message(error)} 送信結果を確認できません。会話の発言を確認してください。`,
+          `${message(error)} Could not confirm delivery. Check the conversation messages.`,
+        ));
+      }
+      return false;
+    } finally {
+      if (inFlightSend === operation) inFlightSend = undefined;
+      if (current === conversation) setSending(false);
+    }
+  }
+
+  async function configureApi(config: ApiAgentConfig): Promise<boolean> {
+    const conversation = current;
+    if (!conversation?.item.api || !validApiAgentConfig(config) || !latestApiStatus || !apiStatusFresh() || pendingApiConfig || routeSwitch) return false;
+    if (isDemo()) {
+      const { model, permissionMode, budget, effort } = config;
+      const demoStatus = { ...latestApiStatus, model, permissionMode, budget, effort };
+      demoApiStatuses.set(conversation.item.key, demoStatus);
+      updateApiStatus(demoStatus);
+      return true;
+    }
+    const client = socket();
+    const session = conversation.session;
+    if (!client || !session || !conversation.attached || link() !== "ready") return false;
+    const epoch = generation;
+    const valid = () => current === conversation && generation === epoch;
+    const deadline = 15_000;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    let confirmState!: (ok: boolean) => void;
+    const confirmed = new Promise<boolean>(resolve => {
+      confirmState = resolve;
+      timeout = setTimeout(() => resolve(false), deadline);
+    });
+    const waiter = { config, confirm: confirmState };
+    pendingApiConfig = waiter;
+    setApiConfiguring(true);
+    setError(undefined);
+    setOutcome(undefined);
+    try {
+      const reply = await client.request({ type: "api_agent_configure", v: version(), id: client.makeId(), session, config,
+        expectedApiConversationId: conversation.expectedId ?? conversation.item.sessionId }, deadline,
+        { accept: value => value.type === "api_agent_configure_result" && value.session === session });
+      if (!valid() || reply.type !== "api_agent_configure_result") return false;
+      if (!reply.ok) throw new Error(apiAgentError(reply.error) ?? t("API 作業の設定を保存できませんでした。", "Could not save API agent settings."));
+      // キーの取得元は status に載らない。結果の受領と、公開される項目の現在値を確認する。
+      if (latestApiStatus && matchesApiAgentStatus(config, latestApiStatus)) confirmState(true);
+      if (await confirmed && valid()) { setOutcome(t("API 作業の設定を保存しました。", "Saved API agent settings.")); return true; }
+      if (valid()) throw new Error(t("API 作業の設定の反映を確認できませんでした。", "Could not confirm that API agent settings were applied."));
+      return false;
+    } catch (error) {
+      if (valid()) setError(message(error));
+      return false;
+    } finally {
+      clearTimeout(timeout);
+      if (pendingApiConfig === waiter) pendingApiConfig = undefined;
+      if (valid()) setApiConfiguring(false);
+    }
+  }
+
+  async function runApiAction(action: "interrupt" | "sendNow"): Promise<void> {
+    const conversation = current;
+    const state = latestApiStatus;
+    if (!conversation?.item.api || state?.state !== "running" || !apiStatusFresh() || inFlightApiAction
+      || link() !== "ready" || routeSwitch) return;
+    if (action === "sendNow" && (state.sendNowAvailable !== true || !state.queued || approvals().length || question())) return;
+    setError(undefined);
+    setOutcome(undefined);
+    if (isDemo()) {
+      const result: ApiAgentStatus = { ...state, state: "idle", queued: 0, progress: undefined,
+        outcome: action === "interrupt" ? "interrupted" : "success" };
+      demoApiStatuses.set(conversation.item.key, result);
+      updateApiStatus(result);
+      return;
+    }
+    const client = socket();
+    const session = conversation.session;
+    if (!client || !session || !conversation.attached) return;
+    const epoch = generation;
+    const valid = () => current === conversation && generation === epoch;
+    const envelope = { v: version(), id: client.makeId(), session, expectedApiConversationId: conversation.expectedId ?? conversation.item.sessionId };
+    const operation = { conversation };
+    inFlightApiAction = operation;
+    setApiAction(action);
+    try {
+      const reply = action === "interrupt"
+        ? await client.request({ type: "pane_key_send", ...envelope, key: "C-c" }, 25_000,
+          { accept: value => value.type === "pane_key_send_result" })
+        : await client.request({ type: "chat_send_now", ...envelope }, 35_000,
+          { accept: value => value.type === "chat_send_now_result" });
+      if (!valid()) return;
+      if (reply.type === "pane_key_send_result" && !reply.ok) {
+        throw new Error(reply.error || t("中断を確認できませんでした。", "Could not confirm interruption."));
+      }
+      if (reply.type === "chat_send_now_result" && reply.status !== "sent") {
+        throw new Error(reply.error ?? (reply.status === "nothing_queued"
+          ? t("送信待ちの発言はありません。", "There are no queued messages to send.")
+          : t("今すぐ送信できませんでした。", "Could not send immediately.")));
+      }
+    } catch (error) {
+      if (valid()) setError(message(error));
+    } finally {
+      if (inFlightApiAction === operation) inFlightApiAction = undefined;
+      if (valid()) setApiAction(undefined);
+    }
+  }
+
+  async function switchApiRoute(item: SessionListItem, work: ApiAgentRouteSwitchWork): Promise<ApiAgentRouteSwitchResult> {
+    const conversation = current;
+    const client = socket();
+    const refused = (): ApiAgentRouteSwitchResult => ({
+      state: "rejected",
+      message: t("会話が入力待ちになってからもう一度お試しください。", "Wait until the conversation is idle and try again."),
+    });
+    const occupied = () => inFlightSend?.conversation === conversation || pendingApiConfig !== undefined || !!inFlightApiAction
+      || approvals().length > 0 || !!question() || cliProcessing === true
+      || (item.api && conversation?.attached && (!apiStatusFresh() || !latestApiStatus
+        || latestApiStatus.state !== "idle" || latestApiStatus.queued > 0));
+    if (!conversation || !client || item.agent !== "claude" || conversation.item.key !== item.key
+      || conversation.item.api !== item.api || item.peerLive || item.busy || item.turn || item.recovery
+      || attaching || routeSwitch || occupied()) return refused();
+    const operation = { conversation, lostRuntime: false };
+    const epoch = generation;
+    const valid = () => routeSwitch === operation && current === conversation && generation === epoch && socket() === client;
+    const unknown = (): ApiAgentRouteSwitchResult => ({
+      state: "unknown",
+      message: t("切り替えの結果を確認できませんでした。会話一覧を確認してください。", "Could not confirm the route switch result. Please check the session list."),
+    });
+    routeSwitch = operation;
+    setSwitchingRoute(true);
+    let next: SessionListItem | undefined;
+    let result: ApiAgentRouteSwitchResult = unknown();
+    try {
+      result = await work({ socket: client, version: version() }, () => valid() && !occupied());
+      if (!valid()) return unknown();
+      const nextName = result.state === "changed" && result.route === "api" ? result.session : undefined;
+      if (nextName) {
+        const runtime = await findRuntime(client, nextName, undefined, valid);
+        if (runtime?.alive && runtime.executionRoute === "api" && (runtime.agent ?? "claude") === "claude"
+          && (runtime.providerSessionId ?? runtime.claudeSessionId) === item.sessionId) {
+          next = { ...item, api: true, executionRoute: "api", live: true, sessionName: runtime.name, cwd: runtime.cwd };
+        }
+      } else {
+        // 返却や不明な応答のあとに、永続記録を取り直す。会話の再起動は利用者が選ぶ。
+        const reply = await client.request({ type: "claude_session_list_request", v: version(), id: client.makeId() }, undefined,
+          { accept: value => value.type === "claude_session_list_response" });
+        if (!valid()) return unknown();
+        const record = reply.type === "claude_session_list_response"
+          ? reply.claudeSessions.find(row => row.sessionId === item.sessionId && (row.agent ?? "claude") === item.agent) : undefined;
+        if (record) {
+          const api = record.executionRoute === "api";
+          next = { ...item, api, executionRoute: record.executionRoute, cwd: record.cwd, title: record.title,
+            live: !!record.liveSessionName || !!record.peerSessionName, sessionName: record.liveSessionName,
+            peerLive: !record.liveSessionName && !!record.peerSessionName, peerBridged: record.peerBridged === true };
+          if (result.state === "changed" && result.route === "terminal" && api) result = unknown();
+        } else if (result.state === "changed" && result.route === "terminal" && (operation.lostRuntime || !item.sessionName)) {
+          // 会話を作った直後はまだ履歴ファイルがない。終了通知と成功応答の両方で表示だけを切り替える。
+          next = { ...item, api: false, executionRoute: undefined, live: false, sessionName: undefined };
+        }
+      }
+      if (!valid()) return unknown();
+      if (result.state === "changed" && !next) result = unknown();
+    } catch {
+      result = unknown();
+    } finally {
+      if (routeSwitch === operation) { routeSwitch = undefined; setSwitchingRoute(false); }
+    }
+    if (current !== conversation || generation !== epoch || socket() !== client) return unknown();
+    if (next && (next.api !== item.api || next.sessionName !== item.sessionName || operation.lostRuntime)) {
+      if (conversation.session) idle(client, conversation.session);
+      disconnected();
+      latestApiStatus = undefined;
+      setApiStatus(undefined);
+      setApiRestore(undefined);
+      setPreview(undefined);
+      conversation.item = next;
+      conversation.session = next.sessionName;
+      conversation.resumeName = undefined;
+      settings.select(next, false);
+      register(next);
+      if (!next.peerLive) void attach();
+      else setLink("stopped");
+    } else if (operation.lostRuntime) {
+      disconnected();
+      setLink("stopped");
+    }
+    return result;
+  }
+
+  async function decide(id: string, decision: Decision): Promise<void> {
+    const conversation = current;
+    const approval = approvals().find(item => item.id === id);
+    if (!conversation || !approval || deciding() || link() !== "ready" || routeSwitch) return;
+    setError(undefined);
+    setOutcome(undefined);
+    if (isDemo()) {
+      setApprovals(items => items.filter(item => item.id !== id));
+      demoClearPending(conversation.item, id, "approval");
+      setOutcome(decision === "allow" ? t("許可しました。", "Allowed.") : t("拒否しました。", "Denied."));
+      return;
+    }
+    const client = socket();
+    const session = conversation.session;
+    if (!client || !conversation.attached || !session || approval.session !== session) return;
+    const epoch = generation;
+    setDeciding(id);
+    try {
+      const reply = await client.request({ type: "approval_decision", v: version(), id, session, decision }, 6_000,
+        { accept: value => value.type === "approval_decision_result" && value.session === session });
+      if (current !== conversation || generation !== epoch || reply.type !== "approval_decision_result") return;
+      notePendingClear(id);
+      setApprovals(items => items.filter(item => item.id !== id));
+      if (reply.status === "stale") setError(t("この承認はすでに終了しています。", "This approval request is no longer active."));
+      else setOutcome(decision === "allow" ? t("許可しました。", "Allowed.") : t("拒否しました。", "Denied."));
+    } catch (error) {
+      if (current === conversation && generation === epoch) setError(message(error));
+    } finally {
+      if (current === conversation && generation === epoch) setDeciding(undefined);
+    }
+  }
+
+  async function answer(id: string, answers: QuestionAnswer[]): Promise<void> {
+    const conversation = current;
+    if (!conversation || question()?.id !== id || answering() || link() !== "ready" || routeSwitch) return;
+    setError(undefined);
+    setOutcome(undefined);
+    if (isDemo()) {
+      setQuestion(undefined);
+      demoClearPending(conversation.item, id, "question");
+      setOutcome(t("回答しました。", "Answered."));
+      return;
+    }
+    const client = socket();
+    const session = conversation.session;
+    if (!client || !conversation.attached || !session) return;
+    const epoch = generation;
+    setAnswering(id);
+    try {
+      await client.request({ type: "question_answer", v: version(), id, session, answers }, 25_000,
+        { accept: value => value.type === "remote_pending_cleared" && value.kind === "question" && value.session === session });
+      if (current === conversation && generation === epoch) setOutcome(t("回答しました。", "Answered."));
+    } catch (error) {
+      if (current === conversation && generation === epoch) {
+        if (error instanceof WireRequestError && (error.code === "question_stale" || error.code === "question_already_answered")) {
+          if (question()?.id === id) setQuestion(undefined);
+        }
+        setError(message(error));
+      }
+    } finally {
+      if (current === conversation && generation === epoch) setAnswering(undefined);
+    }
+  }
+
+  return { rows, link, hasMore, loadingMore, preview, previewFresh, approvals, question, sending, answering, deciding, error, outcome, review, settings,
+    apiStatus, apiStatusFresh, apiConfiguring, apiAction, apiPreparation, apiRestore, configureApi, runApiAction, rememberDemoApiConfig, seedDemoApiStatus,
+    switchApiRoute, switchingRoute, uploadAttachment,
+    open, leave, receive, attach, disconnected, syncRuntime, older, send, decide, answer };
+}

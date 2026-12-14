@@ -1,0 +1,57 @@
+name: Release
+
+# タグ push（例: v0.1.0）で tailii-web を npm 公開する。
+# 手動実行（workflow_dispatch）でも起動できる。
+#
+# 認証は npm Trusted Publishing（OIDC）。トークンは使わない。
+# 前提: npmjs.com の tailii-web パッケージの Settings → Trusted Publisher に、
+# このリポジトリ（namasugi/tailii-web）と **このファイル名（release.yml）** を
+# 登録しておくこと。
+# 要件: `id-token: write`・Node 22.14 以上・npm 11.5.1 以上（npm docs: trusted-publishers）。
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  # OIDC トークンの発行に必須（これが無いと trusted publishing は成立しない）。
+  id-token: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: "https://registry.npmjs.org"
+          cache: npm
+
+      # trusted publishing は npm 11.5.1 以上が要る（Node 同梱版が古い場合の保険）。
+      - name: Ensure npm supports trusted publishing
+        run: |
+          npm install -g npm@latest
+          npm --version
+
+      - name: Verify tag matches package.json version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PKG_VERSION="$(node -p 'require("./package.json").version')"
+          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
+            echo "Tag version ($TAG_VERSION) does not match package.json ($PKG_VERSION)" >&2
+            exit 1
+          fi
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+
+      - name: Publish tailii-web
+        run: npm publish --access public

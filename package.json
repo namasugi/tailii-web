@@ -1,0 +1,64 @@
+{
+  "name": "tailii-web",
+  "version": "0.1.1",
+  "description": "Tailii Web — browser client for controlling Claude Code, Codex, and Antigravity sessions via tailii-host",
+  "author": "Namasugi",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/namasugi/tailii-web.git"
+  },
+  "homepage": "https://github.com/namasugi/tailii-web#readme",
+  "bugs": {
+    "url": "https://github.com/namasugi/tailii-web/issues"
+  },
+  "keywords": [
+    "tailii",
+    "claude-code",
+    "claude",
+    "codex",
+    "antigravity",
+    "web-client",
+    "coding-agent",
+    "remote-control"
+  ],
+  "type": "module",
+  "bin": {
+    "tailii-web": "./dist-server/cli.js"
+  },
+  "files": [
+    "dist",
+    "dist-server",
+    "LICENSE",
+    "README.md",
+    "README.ja.md"
+  ],
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "dev": "vite",
+    "lint": "npm run typecheck",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit",
+    "build:client": "vite build",
+    "build:server": "tsc -p tsconfig.server.json && chmod +x dist-server/cli.js",
+    "build": "npm run build:client && npm run build:server",
+    "prepublishOnly": "npm run build",
+    "serve": "node dist-server/cli.js",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "ws": "^8.21.1"
+  },
+  "devDependencies": {
+    "@solidjs/vite-plugin": "^3.0.1",
+    "@solidjs/web": "^2.0.5",
+    "@types/node": "^24.13.3",
+    "@types/ws": "^8.18.1",
+    "solid-js": "^2.0.5",
+    "typescript": "^7.0.2",
+    "virtua": "^0.56.0",
+    "vite": "^8.4.2",
+    "vitest": "^5.1.2"
+  }
+}

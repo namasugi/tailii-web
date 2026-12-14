@@ -1,0 +1,480 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ChatTimeline } from "../src/domain/chatTimeline";
+import { initialApiAgentConfig } from "../src/domain/apiAgent";
+import { sessionKey, type SessionListItem } from "../src/domain/sessionFilters";
+import type { ControlMessage, MessageOf } from "../src/protocol/messages";
+import type { SocketLike } from "../src/protocol/wsClient";
+import { createAppStore } from "../src/stores/appStore";
+
+class TestSocket implements SocketLike {
+  readyState = 0;
+  onopen: SocketLike["onopen"] = null;
+  onclose: SocketLike["onclose"] = null;
+  onerror: SocketLike["onerror"] = null;
+  onmessage: SocketLike["onmessage"] = null;
+  sent: ControlMessage[] = [];
+
+  open(): void {
+    this.readyState = 1;
+    this.onopen?.(new Event("open"));
+    this.deliver({ type: "channel_hello", v: 2, maxVersion: 2 });
+  }
+
+  send(data: string): void { this.sent.push(JSON.parse(data) as ControlMessage); }
+  close(): void { this.readyState = 3; }
+  fail(): void { this.onclose?.({} as CloseEvent); }
+  deliver(event: ControlMessage): void { this.onmessage?.(new MessageEvent("message", { data: JSON.stringify(event) })); }
+
+  last<T extends ControlMessage["type"]>(type: T): MessageOf<T> {
+    const value = [...this.sent].reverse().find(item => item.type === type);
+    expect(value, type).toBeDefined();
+    return value as MessageOf<T>;
+  }
+}
+
+const item = (name: string, agent: SessionListItem["agent"] = "claude", live = true): SessionListItem => ({
+  key: sessionKey(agent, `${name}-id`), sessionId: `${name}-id`, title: name, agent, cwd: "/work",
+  sessionName: live ? name : undefined, live, busy: false, turn: false, peerLive: false, peerBridged: false,
+  api: false, worktree: false, unread: false, pinned: false, running: 0,
+});
+
+const line = (id: string, text: string, eof = true): MessageOf<"chat_output"> => ({
+  type: "chat_output", v: 2, streamId: id, role: "assistant", text, eof,
+});
+
+const stopList = (id: string, row: SessionListItem): MessageOf<"session_list_response"> => ({
+  type: "session_list_response", v: 2, id,
+  sessions: [{ name: row.sessionName!, agent: row.agent, cwd: row.cwd, providerSessionId: row.sessionId, alive: true,
+    executionRoute: row.executionRoute }],
+});
+
+const apiRow = (name: string, live = true): SessionListItem => ({ ...item(name, "claude", live), api: true, executionRoute: "api" });
+const apiStatus = (session: string, change: Partial<MessageOf<"api_agent_status">> = {}): MessageOf<"api_agent_status"> => ({
+  type: "api_agent_status", v: 2, session, state: "idle", model: initialApiAgentConfig.model, budget: initialApiAgentConfig.budget,
+  permissionMode: "default", usage: { totalUsd: 0, turns: 0, unconfirmedTurns: 0 }, queued: 0, ...change,
+});
+
+const waiting = (id: string): MessageOf<"question_prompt"> => ({ type: "question_prompt", v: 2, id,
+  questions: [{ header: "確認", question: "進めますか？", multiSelect: false, options: [{ label: "はい", description: "" }] }],
+});
+
+function setup() {
+  const sockets: TestSocket[] = [];
+  const store = createAppStore({ storage: { getItem: () => null, setItem: () => {} }, createSocket: () => {
+    const socket = new TestSocket();
+    sockets.push(socket);
+    return socket;
+  } });
+  store.start();
+  const socket = sockets[0]!;
+  socket.open();
+  return { store, socket, sockets };
+}
+
+async function reachAttach(socket: TestSocket, row: SessionListItem, history: string[] = [], hasMore = false) {
+  const alive = socket.last("session_alive_query");
+  socket.deliver({ type: "session_alive_query_result", v: 2, id: alive.id, name: row.sessionName!, alive: true });
+  await Promise.resolve();
+  if (socket.sent.at(-1)?.type === "history_page_request") {
+    socket.deliver({ type: "history_page_response", v: 2, id: socket.last("history_page_request").id,
+      lines: history, hasMore, hostNowMs: 10_000 });
+    await Promise.resolve();
+    await Promise.resolve();
+  }
+  return socket.last("session_reattach");
+}
+
+afterEach(() => vi.useRealTimers());
+
+describe("会話の履歴", () => {
+  it("Claude の発言は会話IDと開いたときの実行経路を送り、経路が変わったら自動で再送しない", async () => {
+    const { store, socket } = setup();
+    try {
+      const sessionId = "0ad205bb-8a13-4a74-a51c-1622536c9d3d";
+      const row = { ...item("route-chat"), sessionId, key: sessionKey("claude", sessionId) };
+      store.openDetail(row);
+      const reattach = await reachAttach(socket, row);
+      socket.deliver(stopList(reattach.id, row));
+      await Promise.resolve();
+      const send = store.chat.send("定額プランからの発言");
+      const message = socket.last("chat_send");
+      expect(message).toMatchObject({ expectedConversationId: sessionId, expectedExecutionRoute: "terminal" });
+      socket.deliver({ type: "chat_send_result", v: 2, id: message.id, status: "failed", error: "execution_route_changed" });
+      expect(await send).toBe(false);
+      expect(store.chat.error()).toContain("会話の実行経路が変わりました");
+      expect(socket.sent.filter(frame => frame.type === "chat_send")).toHaveLength(1);
+    } finally { store.dispose(); }
+  });
+
+  it("古いページを先頭に置き、同じ本文のライブ別名と確定の重複を除く", () => {
+    const timeline = new ChatTimeline();
+    timeline.addPage([JSON.stringify(line("history", "返信"))], "recent");
+    timeline.receive({ type: "chat_stream_alias", v: 2, streamId: "live", aliasStreamIds: ["history"] });
+    timeline.receive(line("live", "返", false));
+    timeline.receive(line("live", "信", false));
+    timeline.receive(line("live", ""));
+    timeline.addPage([JSON.stringify(line("older", "古い返信"))], "older");
+    expect(timeline.list().map(row => row.kind === "text" && row.text)).toEqual(["古い返信", "返信"]);
+  });
+
+  it("ページを取得して差分購読し、再接続では送信せずログを保持する", async () => {
+    vi.useFakeTimers();
+    const { store, socket, sockets } = setup();
+    try {
+      const row = item("chat-a");
+      store.openDetail(row);
+      const attach = await reachAttach(socket, row, [JSON.stringify(line("history", "初回"))], true);
+      expect(attach).toMatchObject({ name: "chat-a", newerThanMs: 5_000 });
+      socket.deliver(stopList(attach.id, row));
+      socket.deliver(line("live", "これから"));
+      await Promise.resolve();
+      const older = store.chat.older();
+      const page = socket.last("history_page_request");
+      expect(page).toMatchObject({ beforeStreamId: "history", name: "chat-a" });
+      socket.deliver({ type: "history_page_response", v: 2, id: page.id, lines: [JSON.stringify(line("old", "前回"))],
+        hasMore: false, hostNowMs: 12_000 });
+      await older;
+      expect(store.chat.rows().map(row => row.kind === "text" && row.text)).toEqual(["前回", "初回", "これから"]);
+      socket.deliver({ type: "approval_request", v: 2, id: "old", session: "chat-a",
+        tool: "Bash", summary: "旧承認", cwd: "/work" });
+      expect(store.chat.approvals()[0]?.id).toBe("old");
+      const sending = store.chat.send("利用者の入力");
+      expect(socket.last("chat_send")).toMatchObject({ session: "chat-a", text: "利用者の入力" });
+      expect(socket.last("chat_send")).not.toHaveProperty("expectedExecutionRoute");
+      socket.fail();
+      await expect(sending).resolves.toBe(false);
+      expect(store.chat.sending()).toBe(false);
+      expect(store.chat.link()).toBe("offline");
+      expect(store.chat.approvals()).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1_000);
+      const replacement = sockets[1]!;
+      replacement.open();
+      const reattach = await reachAttach(replacement, row);
+      expect(reattach.newerThanMs).toBe(5_000);
+      replacement.deliver(stopList(reattach.id, row));
+      replacement.deliver(line("live", "これから"));
+      await Promise.resolve();
+      expect(store.chat.link()).toBe("ready");
+      expect(store.chat.rows()).toHaveLength(3);
+      expect(store.chat.approvals()).toEqual([]);
+      expect(replacement.sent.some(frame => frame.type === "chat_send")).toBe(false);
+    } finally { store.dispose(); }
+  });
+
+  it("切断中に端末が変わった会話を最新の端末で購読し、古い死活照会を無視する", async () => {
+    vi.useFakeTimers();
+    const { store, socket, sockets } = setup();
+    try {
+      const row = item("chat-a");
+      store.openDetail(row);
+      const attach = await reachAttach(socket, row, [JSON.stringify(line("history", "初回"))]);
+      socket.deliver(stopList(attach.id, row));
+      await Promise.resolve();
+      expect(store.chat.link()).toBe("ready");
+      socket.fail();
+      await vi.advanceTimersByTimeAsync(1_000);
+      const replacement = sockets[1]!;
+      replacement.open();
+      const outdated = replacement.last("session_alive_query");
+      const resumed = { ...row, sessionName: "chat-b" };
+      replacement.deliver({
+        type: "claude_session_list_response", v: 2, id: replacement.last("claude_session_list_request").id,
+        claudeSessions: [{ ...row, liveSessionName: resumed.sessionName }], liveSessionsResolved: true,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(store.detail()?.sessionName).toBe("chat-b");
+      expect(replacement.last("session_alive_query").name).toBe("chat-b");
+      replacement.deliver({ type: "session_alive_query_result", v: 2, id: outdated.id, name: "chat-a", alive: false });
+      const reattach = await reachAttach(replacement, resumed);
+      expect(reattach).toMatchObject({ name: "chat-b", newerThanMs: 5_000 });
+      replacement.deliver(stopList(reattach.id, resumed));
+      await Promise.resolve();
+      expect(store.chat.link()).toBe("ready");
+      expect(store.chat.rows().map(row => row.kind === "text" && row.text)).toEqual(["初回"]);
+    } finally { store.dispose(); }
+  });
+
+  it("会話を切り替えたら、古い応答・承認・設問は新しい会話へ流さない", async () => {
+    const { store, socket } = setup();
+    try {
+      const first = item("first");
+      const second = item("second", "codex");
+      store.openDetail(first);
+      const firstAttach = await reachAttach(socket, first);
+      store.openDetail(second);
+      expect(socket.last("session_idle_hint").name).toBe("first");
+      socket.deliver(stopList(firstAttach.id, first));
+      socket.deliver(line("old", "前の会話"));
+      socket.deliver(waiting("old-question"));
+      const secondAttach = await reachAttach(socket, second);
+      socket.deliver(stopList(secondAttach.id, second));
+      socket.deliver(line("new", "次の会話"));
+      socket.deliver({ type: "approval_request", v: 1, id: "old-approval", session: "first", tool: "tool", summary: "確認", cwd: "/work" });
+      socket.deliver(waiting("current-question"));
+      await Promise.resolve();
+      expect(store.chat.rows().map(row => row.kind === "text" && row.text)).toEqual(["次の会話"]);
+      expect(store.chat.approvals()).toEqual([]);
+      await store.chat.decide("old-approval", "allow");
+      const answer = { questionIndex: 0, multiSelect: false, selectedOptionIndexes: [0] };
+      await store.chat.answer("old-question", [answer]);
+      expect(socket.sent.some(frame => frame.type === "approval_decision" || frame.type === "question_answer")).toBe(false);
+      const pending = store.chat.answer("current-question", [answer]);
+      expect(socket.last("question_answer")).toMatchObject({ session: "second", id: "current-question", answers: [answer] });
+      socket.deliver({ type: "remote_pending_cleared", v: 2, kind: "question", session: "second", id: "current-question" });
+      await pending;
+      expect(store.chat.question()).toBeUndefined();
+      const sending = store.chat.send("次の指示");
+      const turn = socket.last("codex_turn_start");
+      expect(turn.session).toBe("second");
+      socket.deliver({ type: "codex_turn_start_result", v: 2, id: turn.id, status: "started" });
+      await expect(sending).resolves.toBe(true);
+    } finally { store.dispose(); }
+  });
+
+  it("停止中の会話は、会話を開くだけでは起動しない", () => {
+    const { store, socket } = setup();
+    try {
+      store.openDetail(item("stopped", "claude", false));
+      expect(store.chat.link()).toBe("stopped");
+      expect(socket.sent.some(frame => frame.type === "session_start" || frame.type === "session_reattach")).toBe(false);
+    } finally { store.dispose(); }
+  });
+
+  it("起動名が別の会話に再利用されていた場合は仮の履歴を公開しない", async () => {
+    const { store, socket } = setup();
+    try {
+      const wanted = item("reused");
+      store.openDetail(wanted);
+      const attach = await reachAttach(socket, wanted, [JSON.stringify(line("wrong", "別の会話の履歴"))], true);
+      expect(store.chat.rows()).toEqual([]);
+      expect(attach.webConversationId).toBe(wanted.sessionId);
+      socket.deliver(stopList(attach.id, { ...wanted, sessionId: "another-conversation-id" }));
+      socket.deliver(line("wrong-live", "別の会話の応答"));
+      await Promise.resolve();
+      expect(store.chat.link()).toBe("failed");
+      expect(store.chat.rows()).toEqual([]);
+      expect(store.chat.hasMore()).toBe(false);
+    } finally { store.dispose(); }
+  });
+
+  it("端末の簡略 reattach 応答では一覧を遡って会話IDを照合してから履歴とライブを表示する", async () => {
+    const { store, socket } = setup();
+    try {
+      const row = item("chat-codex", "codex");
+      store.openDetail(row);
+      const attach = await reachAttach(socket, row, [JSON.stringify(line("prior", "履歴"))]);
+      socket.deliver({ type: "session_list_response", v: 2, id: attach.id,
+        sessions: [{ name: row.sessionName!, cwd: row.cwd, backend: "herdr", alive: true }] });
+      socket.deliver(line("active", "ライブ応答"));
+      socket.deliver(waiting("buffered-question"));
+      await Promise.resolve();
+      expect(store.chat.rows()).toEqual([]);
+      expect(store.chat.question()).toBeUndefined();
+      const first = socket.last("session_list_request");
+      expect(first.webAttachId).toBe(attach.id);
+      socket.deliver({ type: "session_list_response", v: 2, id: first.id, sessions: [], nextCursor: "next" });
+      await Promise.resolve();
+      const second = socket.last("session_list_request");
+      expect(second).toMatchObject({ cursor: "next", webAttachId: attach.id });
+      socket.deliver(stopList(second.id, row));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(store.chat.link()).toBe("ready");
+      expect(store.chat.rows().map(row => row.kind === "text" && row.text)).toEqual(["履歴", "ライブ応答"]);
+      expect(store.chat.question()?.id).toBe("buffered-question");
+    } finally { store.dispose(); }
+  });
+
+  it.each(["allow", "deny"] as const)("デモで承認を %s してから設問を出し、再入室で復元しない", async (decision) => {
+    const { store } = setup();
+    try {
+      store.setDemo(true);
+      const approval = store.items().find(item => item.sessionName === "demo-export-live")!;
+      const question = store.items().find(item => item.sessionName === "demo-audio-live")!;
+      expect(store.pending().map(({ kind }) => kind)).toEqual(["approval"]);
+      expect(Object.fromEntries(store.tailSlots().map(({ item, state }) => [item.sessionName, state]))).toEqual({
+        "demo-map-live": "run", "demo-export-live": "you", "demo-audio-live": "idle", "demo-search-live": "run",
+      });
+      store.openDetail(question);
+      expect(store.chat.question()).toBeUndefined();
+      store.openDetail(approval);
+      expect(store.chat.approvals()).toHaveLength(1);
+      await store.chat.decide("demo-approval", decision);
+      expect(store.pending().map(({ kind }) => kind)).toEqual(["question"]);
+      store.closeDetail();
+      store.openDetail(approval);
+      expect(store.chat.approvals()).toEqual([]);
+      store.openDetail(question);
+      expect(store.chat.question()?.id).toBe("demo-question");
+      await store.chat.answer("demo-question", [{ questionIndex: 0, multiSelect: false, selectedOptionIndexes: [0] }]);
+      expect(store.pending()).toEqual([]);
+      store.closeDetail();
+      store.openDetail(question);
+      expect(store.chat.question()).toBeUndefined();
+      store.setDemo(false);
+      expect(store.pending()).toEqual([]);
+      store.setDemo(true);
+      expect(store.pending().map(({ kind }) => kind)).toEqual(["approval"]);
+    } finally { store.dispose(); }
+  });
+});
+
+describe("会話のライブ表示", () => {
+  it("端末の停止通知を優先し、切断で前回のフレームを残して再接続時に通番を取り直す", async () => {
+    vi.useFakeTimers();
+    const { store, socket, sockets } = setup();
+    try {
+      const row = item("chat-a");
+      store.openDetail(row);
+      socket.deliver(stopList((await reachAttach(socket, row)).id, row));
+      await Promise.resolve();
+      const preview = (seq: number, text: string) => ({ type: "pane_preview", v: 2, session: "chat-a", seq, active: true, text } as const);
+      socket.deliver(preview(50, "最初の作業"));
+      expect(store.chat.preview()?.text).toBe("最初の作業");
+      socket.deliver({ type: "session_processing_state", v: 2, session: "chat-a", active: false });
+      socket.deliver(preview(51, "遅れて届いた作業"));
+      expect(store.chat.preview()).toBeUndefined();
+      socket.deliver({ type: "session_processing_state", v: 2, session: "chat-a", active: true });
+      expect(store.chat.preview()).toBeUndefined();
+      socket.deliver(preview(52, "次の作業"));
+      socket.fail();
+      expect(store.chat.preview()).toMatchObject({ seq: 52, text: "次の作業" });
+      expect(store.chat.previewFresh()).toBe(false);
+      await vi.advanceTimersByTimeAsync(1_000);
+      const replacement = sockets[1]!;
+      replacement.open();
+      replacement.deliver(stopList((await reachAttach(replacement, row)).id, row));
+      replacement.deliver(preview(1, "再接続後の状態"));
+      await Promise.resolve();
+      expect(store.chat.preview()).toMatchObject({ seq: 1, text: "再接続後の状態" });
+      expect(store.chat.previewFresh()).toBe(true);
+    } finally { store.dispose(); }
+  });
+
+  it("API 作業は設定の同期前に送信を止め、処理中の入力と中断をホストで確認する", async () => {
+    const { store, socket } = setup();
+    try {
+      const row = apiRow("sdk");
+      store.openDetail(row);
+      const attach = await reachAttach(socket, row);
+      expect(attach).toMatchObject({ webExecutionRoute: "api", webConversationId: row.sessionId });
+      socket.deliver(stopList(attach.id, row));
+      await Promise.resolve();
+      expect(await store.chat.send("準備前の指示")).toBe(false);
+
+      socket.deliver(apiStatus("sdk", { state: "running", progress: { phase: "tool", toolName: "Read" }, queued: 1, sendNowAvailable: true }));
+      const sending = store.chat.send("作業中の追加指示");
+      const send = socket.last("chat_send");
+      await expect(store.chat.send("二重送信")).resolves.toBe(false);
+      socket.deliver({ type: "chat_send_result", v: 2, id: send.id, status: "accepted" });
+      await expect(sending).resolves.toBe(true);
+
+      const now = store.chat.runApiAction("sendNow");
+      const sendNow = socket.last("chat_send_now");
+      expect(sendNow.expectedApiConversationId).toBe(row.sessionId);
+      socket.deliver({ type: "chat_send_now_result", v: 2, id: sendNow.id, status: "sent" });
+      await now;
+      const stopping = store.chat.runApiAction("interrupt");
+      const interrupt = socket.last("pane_key_send");
+      expect(interrupt).toMatchObject({ key: "C-c", session: "sdk", expectedApiConversationId: row.sessionId });
+      socket.deliver({ type: "pane_key_send_result", v: 2, id: interrupt.id, ok: true, error: null });
+      await stopping;
+      expect(store.chat.apiStatus()?.state).toBe("running");
+      socket.deliver(apiStatus("sdk", { outcome: "interrupted", restoredTexts: ["未読の追加指示"] }));
+      expect(store.chat.apiRestore()?.texts).toEqual(["未読の追加指示"]);
+    } finally { store.dispose(); }
+  });
+
+  it("API 作業の設定変更はワイヤーの受理と新しい状態の両方で確定する", async () => {
+    const { store, socket } = setup();
+    try {
+      const row = apiRow("sdk");
+      store.openDetail(row);
+      socket.deliver(stopList((await reachAttach(socket, row)).id, row));
+      socket.deliver(apiStatus("sdk"));
+      await Promise.resolve();
+      const config = { ...initialApiAgentConfig, budget: { ...initialApiAgentConfig.budget, turnUsd: 3 } };
+      const saving = store.chat.configureApi(config);
+      const request = socket.last("api_agent_configure");
+      expect(request.expectedApiConversationId).toBe(row.sessionId);
+      expect(request.config).not.toHaveProperty("keySource");
+      socket.deliver({ type: "api_agent_configure_result", v: 2, id: request.id, session: "sdk", ok: true });
+      await Promise.resolve();
+      expect(store.chat.apiConfiguring()).toBe(true);
+      socket.deliver(apiStatus("sdk", { budget: config.budget }));
+      await expect(saving).resolves.toBe(true);
+      expect(store.chat.apiStatus()?.budget.turnUsd).toBe(3);
+    } finally { store.dispose(); }
+  });
+
+  it("停止した API 作業は SDK の準備を確かめて同じ会話を API 経路で再開する", async () => {
+    const { store, socket } = setup();
+    try {
+      const row = apiRow("sdk", false);
+      store.openDetail(row);
+      expect(store.chat.link()).toBe("stopped");
+      const resuming = store.chat.attach(true, initialApiAgentConfig);
+      const prepare = socket.last("api_agent_prepare_request");
+      expect(socket.sent.filter(frame => frame.type === "session_start")).toHaveLength(0);
+      socket.deliver({ type: "api_agent_prepare_response", v: 2, id: prepare.id, state: "ready" });
+      const start = await vi.waitFor(() => socket.last("session_start"));
+      expect(start).toMatchObject({ resumeSessionId: row.sessionId, executionRoute: "api", deferSubscribe: true });
+      const runtime = { ...row, sessionName: start.name };
+      socket.deliver(stopList(start.id, runtime));
+      const history = await vi.waitFor(() => socket.last("history_page_request"));
+      socket.deliver({ type: "history_page_response", v: 2, id: history.id, lines: [], hasMore: false, hostNowMs: 10_000 });
+      const attach = await vi.waitFor(() => socket.last("session_reattach"));
+      socket.deliver(stopList(attach.id, runtime));
+      socket.deliver(apiStatus(start.name));
+      await expect(resuming).resolves.toBe(true);
+      expect(store.chat.link()).toBe("ready");
+      expect(store.chat.apiStatus()?.state).toBe("idle");
+    } finally { store.dispose(); }
+  });
+
+  it("引き継ぎ中に端末の終了を受けても、同じ会話 ID の API 作業だけを購読する", async () => {
+    const { store, socket } = setup();
+    try {
+      const row = item("terminal");
+      store.openDetail(row);
+      socket.deliver(stopList((await reachAttach(socket, row)).id, row));
+      await Promise.resolve();
+      const switching = store.chat.switchApiRoute(row, async () => {
+        socket.deliver({ type: "session_liveness_event", v: 2, session: "terminal", alive: false });
+        return { state: "changed", route: "api", session: "new-runtime" };
+      });
+      await Promise.resolve();
+      const lookup = socket.last("session_list_request");
+      await expect(store.chat.send("引き継ぎ中の送信")).resolves.toBe(false);
+      const next = { ...row, api: true, executionRoute: "api" as const, sessionName: "new-runtime" };
+      socket.deliver(stopList(lookup.id, next));
+      await expect(switching).resolves.toMatchObject({ state: "changed", route: "api" });
+      expect(store.detail()).toMatchObject({ api: true, sessionId: row.sessionId, sessionName: "new-runtime" });
+      expect(socket.last("session_alive_query").name).toBe("new-runtime");
+      expect(socket.sent.filter(frame => frame.type === "session_start")).toHaveLength(0);
+    } finally { store.dispose(); }
+  });
+
+  it("定額プランに戻した後の会話を自動で起動しない", async () => {
+    const { store, socket } = setup();
+    try {
+      const row = apiRow("sdk");
+      store.openDetail(row);
+      socket.deliver(stopList((await reachAttach(socket, row)).id, row));
+      socket.deliver(apiStatus("sdk"));
+      await Promise.resolve();
+      const switching = store.chat.switchApiRoute(row, async () => {
+        socket.deliver({ type: "session_liveness_event", v: 2, session: "sdk", alive: false });
+        return { state: "changed", route: "terminal" };
+      });
+      await Promise.resolve();
+      const history = socket.last("claude_session_list_request");
+      socket.deliver({ type: "claude_session_list_response", v: 2, id: history.id, liveSessionsResolved: true,
+        claudeSessions: [{ sessionId: row.sessionId, cwd: row.cwd, title: row.title }] });
+      await expect(switching).resolves.toMatchObject({ state: "changed", route: "terminal" });
+      expect(store.detail()).toMatchObject({ api: false, live: false });
+      expect(store.chat.link()).toBe("stopped");
+      expect(socket.sent.filter(frame => frame.type === "session_start")).toHaveLength(0);
+    } finally { store.dispose(); }
+  });
+});
