@@ -1,7 +1,7 @@
 import { createMemo, createSignal } from "solid-js";
 import { Show } from "@solidjs/web";
 import { VList } from "virtua/solid";
-import { formatNoticeTimestamp, type NoticeRow } from "../domain/notices";
+import { formatNoticeTimestamp, offersUpdateAction, type NoticeRow } from "../domain/notices";
 import { t } from "../i18n/locale";
 import { WoodblockSeal } from "./WoodblockSeal";
 
@@ -78,8 +78,7 @@ export function NoticesSheet(props: NoticesSheetProps) {
                   <Show when={row.body}>{(body) => <p>{body()}</p>}</Show>
                   <Show when={row.version}><p class="mono">{t("版", "v")} {row.version}</p></Show>
                   <Show when={row.start}><p>{row.start === "automatic" ? t("自動更新", "Automatic update") : t("手動更新", "Manual update")}</p></Show>
-                  <Show when={latestByTarget().get(row.target) === row.id && (row.target === "claude" || row.target === "codex") &&
-                    row.canUpdate && (row.state === "available" || row.state === "failed")}>
+                  <Show when={offersUpdateAction(row, latestByTarget().get(row.target))}>
                     <button class="action-button" disabled={!props.canUpdate(row)}
                       onClick={() => props.onUpdate(row)}>{row.state === "failed" ? t("再試行", "Retry") : t("更新", "Update")}</button>
                   </Show>

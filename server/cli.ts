@@ -2,6 +2,7 @@
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_WEB_PORT, startWebServer, WEB_HOST } from "./wsServer.js";
+import { WEB_RESTART_EXIT_CODE, WEB_SETTINGS_ENV, WEB_UPDATE_STATUS_ENV } from "./updateBridge.js";
 
 const HELP = `使い方: tailii-web [オプション]
 
@@ -62,7 +63,21 @@ async function main(): Promise<void> {
     return;
   }
 
-  const server = await startWebServer(options);
+  // 見張り役（tailii-host の `tailii web`）から起動されたときだけ、自動更新のやり取りをする。
+  const updateStatusPath = process.env[WEB_UPDATE_STATUS_ENV];
+  const updateSettingsPath = process.env[WEB_SETTINGS_ENV];
+  let restartRequested = false;
+  const server = await startWebServer({
+    ...options,
+    ...(updateStatusPath && updateSettingsPath ? {
+      updateStatusPath,
+      updateSettingsPath,
+      onRestartRequested: () => {
+        restartRequested = true;
+        shutdown();
+      },
+    } : {}),
+  });
   const address = WEB_HOST + ":" + server.port;
   console.error("HTTP: http://" + address);
   console.error("WebSocket: ws://" + address + "/ws");
@@ -71,7 +86,8 @@ async function main(): Promise<void> {
 
   function shutdown(): void {
     void server.close().then(
-      () => { process.exitCode = 0; },
+      // 入れ替えを頼むときは、見張り役が見分けられる終了コードで終わる。
+      () => { process.exitCode = restartRequested ? WEB_RESTART_EXIT_CODE : 0; },
       (error: unknown) => {
         console.error("Web サーバーを終了できませんでした: " + (error instanceof Error ? error.message : String(error)));
         process.exitCode = 1;

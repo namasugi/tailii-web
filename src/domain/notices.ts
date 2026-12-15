@@ -1,5 +1,5 @@
 import { t } from "../i18n/locale";
-import type { ControlMessage } from "../protocol/messages";
+import type { ControlMessage, WebUpdateStatus } from "../protocol/messages";
 import { readStored, writeStored, type BrowserStorage } from "./sessionFilters";
 
 export type NoticeKind = "update" | "appRelease" | "taskSummary" | "tailiiBot" | "taskMerge"
@@ -7,9 +7,9 @@ export type NoticeKind = "update" | "appRelease" | "taskSummary" | "tailiiBot" |
   | "notificationUnavailable" | "operationError";
 export type NoticeCategory = Exclude<NoticeKind, "sessionCleanup" | "worktreeCleanup"> | "cleanup";
 export type NoticeDisplay = "bell" | "quiet" | "hidden";
-export type UpdateTarget = "claude" | "codex" | "host" | "app";
+export type UpdateTarget = "claude" | "codex" | "host" | "app" | "web";
 export type UpdateState = "available" | "updating" | "updated" | "failed" | "manualUpdateNeeded"
-  | "appUpdateNeeded" | "blockedByPolicy";
+  | "appUpdateNeeded" | "blockedByPolicy" | "hostUpdateNeeded";
 
 export interface NoticeRow {
   id: string;
@@ -64,13 +64,25 @@ const preferenceKey = "tailii.notices.preferences.v1";
 const historyKey = "tailii.notices.v1.";
 const historyLimit = 300;
 const hostSnapshotLimit = 50;
-const offerStates = new Set<UpdateState>(["available", "manualUpdateNeeded", "appUpdateNeeded", "blockedByPolicy"]);
+const offerStates = new Set<UpdateState>(["available", "manualUpdateNeeded", "appUpdateNeeded", "blockedByPolicy", "hostUpdateNeeded"]);
+/**
+ * お知らせの行に「更新」「再試行」のボタンを出すか。画面から更新を始められる対象（Claude Code・Codex・
+ * Web クライアント）の、いちばん新しい行だけに出す。古い行のボタンで前の版へ向けた更新を始めない。
+ */
+export function offersUpdateAction(row: NoticeRow, latestRowId: string | undefined): boolean {
+  return latestRowId === row.id
+    && (row.target === "claude" || row.target === "codex" || row.target === "web")
+    && row.canUpdate === true
+    && (row.state === "available" || row.state === "failed");
+}
+
 function updateTargetName(target: UpdateTarget): string {
   switch (target) {
     case "claude": return "Claude Code";
     case "codex": return "Codex";
     case "host": return t("ホスト", "Host");
     case "app": return t("アプリ", "App");
+    case "web": return t("Web クライアント", "Web client");
   }
 }
 
@@ -126,6 +138,10 @@ function updateTitle(input: UpdateInput): string {
       );
     case "appUpdateNeeded":
       return t("アプリの更新が必要です", "App update required");
+    case "hostUpdateNeeded":
+      return input.version
+        ? t(`${name} ${input.version} にはホストの更新が必要です`, `${name} ${input.version} needs a newer host`)
+        : t(`${name}の更新にはホストの更新が必要です`, `Updating ${name} needs a newer host`);
     case "blockedByPolicy":
       return t(`${name}の更新は管理ポリシーで無効です`, `Updates for ${name} are disabled by policy`);
     case "current":
@@ -230,6 +246,59 @@ export class NoticeHistory {
       });
     } else if (!pending && installed && reached(installed, this.latest("host")?.version)) {
       this.recordUpdate({ target: "host", state: "current", version: installed, timestamp });
+    }
+  }
+
+  /**
+   * Web サーバーが知らせる更新の状態を、お知らせの行にする。
+   * `supervised` でない起動（`npx tailii-web` を直接）では、画面から更新を頼めないので行を出さない。
+   */
+  observeWebUpdate(status: WebUpdateStatus, timestamp = Date.now()): void {
+    if (!status.supervised) return;
+    const target = "web" as const;
+    const version = status.latestVersion;
+    switch (status.state) {
+      case "current":
+        if (status.updatedFrom && status.updatedFrom !== status.version) {
+          // この画面から頼んでいない入れ替え（誰もつないでいない間・起動時）は「自動で」と出す。
+          this.recordUpdate({
+            target, state: "updated", version: status.version, timestamp,
+            ...(this.data.pending.web ? {} : { start: "automatic" as const }),
+          });
+        } else {
+          this.recordUpdate({ target, state: "current", version: status.version, timestamp });
+        }
+        return;
+      case "available":
+        this.recordUpdate({ target, state: "available", version, canUpdate: true, timestamp });
+        return;
+      case "ready":
+        this.recordUpdate({
+          target, state: "available", version, canUpdate: true, timestamp,
+          body: t(
+            "どの画面もつないでいないときに自動で入れ替えます。「更新」でいますぐ入れ替えられます。",
+            "It will be swapped in automatically when no browser is connected. Press Update to swap now.",
+          ),
+        });
+        return;
+      case "updating":
+        this.recordUpdate({ target, state: "updating", version, timestamp });
+        return;
+      case "failed":
+        this.recordUpdate({
+          target, state: "failed", version, canUpdate: true, timestamp,
+          body: status.error || t("更新が完了しませんでした。", "The update did not complete."),
+        });
+        return;
+      case "needsHost":
+        this.recordUpdate({
+          target, state: "hostUpdateNeeded", version, timestamp,
+          body: t(
+            `tailii-host ${status.requiredHost ?? "?"} 以降が必要です（いまは ${status.hostVersion ?? "不明"}）。ホストで「npx tailii-host@latest web」を実行すると更新できます。`,
+            `Requires tailii-host ${status.requiredHost ?? "?"} or later (currently ${status.hostVersion ?? "unknown"}). Run "npx tailii-host@latest web" on the host to update.`,
+          ),
+        });
+        return;
     }
   }
 

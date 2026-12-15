@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { formatNoticeTimestamp, noticeCategories, NoticeHistory } from "../src/domain/notices";
+import { formatNoticeTimestamp, noticeCategories, NoticeHistory, offersUpdateAction } from "../src/domain/notices";
 import type { BrowserStorage } from "../src/domain/sessionFilters";
+import type { WebUpdateStatus } from "../src/protocol/messages";
 
 function memoryStorage(): BrowserStorage {
   const data = new Map<string, string>();
@@ -102,5 +103,111 @@ describe("お知らせ", () => {
     expect(formatNoticeTimestamp(new Date(2026, 11, 11, 1, 10), now)).toBe("今日 1:10");
     expect(formatNoticeTimestamp(new Date(2026, 11, 10, 22, 40), now)).toBe("昨日 22:40");
     expect(formatNoticeTimestamp(new Date(2026, 11, 9, 21, 5), now)).toBe("12/9 21:05");
+  });
+});
+
+describe("Web クライアントの更新のお知らせ", () => {
+  const status = (fields: Partial<WebUpdateStatus>): WebUpdateStatus => ({
+    type: "web_update_status", v: 1, version: "0.2.0", supervised: true, autoUpdate: true, state: "current", ...fields,
+  });
+  const webRows = (history: NoticeHistory) => history.visibleRows().filter(row => row.target === "web");
+
+  it("新しい版があると「更新」を押せる行を出す。同じ知らせが続いても増やさない", () => {
+    const history = new NoticeHistory("host", memoryStorage());
+    history.observeWebUpdate(status({ state: "available", latestVersion: "0.3.0", autoUpdate: false }), 100);
+    history.observeWebUpdate(status({ state: "available", latestVersion: "0.3.0", autoUpdate: false }), 200);
+    expect(webRows(history)).toHaveLength(1);
+    expect(webRows(history)[0]).toMatchObject({
+      kind: "update", state: "available", version: "0.3.0", canUpdate: true, title: "Web クライアント 0.3.0 があります",
+    });
+  });
+
+  it("取得済みのときは、いつ入れ替わるかを添える", () => {
+    const history = new NoticeHistory("host", memoryStorage());
+    history.observeWebUpdate(status({ state: "ready", latestVersion: "0.3.0" }), 100);
+    expect(webRows(history)[0]).toMatchObject({
+      state: "available", canUpdate: true,
+      body: "どの画面もつないでいないときに自動で入れ替えます。「更新」でいますぐ入れ替えられます。",
+    });
+  });
+
+  it("この画面から頼んだ更新は「更新しました」、頼んでいない入れ替えは「自動で更新しました」になる", () => {
+    const manual = new NoticeHistory("host", memoryStorage());
+    manual.observeWebUpdate(status({ state: "available", latestVersion: "0.3.0" }), 100);
+    manual.recordUpdate({ target: "web", state: "updating", version: "0.3.0", start: "manual", timestamp: 110 });
+    manual.observeWebUpdate(status({ version: "0.3.0", updatedFrom: "0.2.0" }), 120);
+    expect(webRows(manual)).toHaveLength(1);
+    expect(webRows(manual)[0]).toMatchObject({ state: "updated", title: "Web クライアント 0.3.0 に更新しました" });
+
+    const automatic = new NoticeHistory("host", memoryStorage());
+    automatic.observeWebUpdate(status({ version: "0.3.0", updatedFrom: "0.2.0" }), 100);
+    expect(webRows(automatic)[0]).toMatchObject({ state: "updated", title: "Web クライアント 0.3.0 に自動で更新しました" });
+    // つなぎ直して同じ知らせを受けても、行を増やさない。
+    automatic.observeWebUpdate(status({ version: "0.3.0", updatedFrom: "0.2.0" }), 200);
+    expect(webRows(automatic)).toHaveLength(1);
+  });
+
+  it("失敗は理由つきの行にし、「再試行」を押せる", () => {
+    const history = new NoticeHistory("host", memoryStorage());
+    history.observeWebUpdate(status({ state: "failed", latestVersion: "0.3.0", error: "npm による Web パッケージのインストールに失敗しました（終了コード 1）。" }), 100);
+    expect(webRows(history)[0]).toMatchObject({
+      state: "failed", canUpdate: true, title: "Web クライアント 0.3.0 に更新できませんでした",
+      body: "npm による Web パッケージのインストールに失敗しました（終了コード 1）。",
+    });
+  });
+
+  it("ホストが古くて入れられない版は、必要な版と更新のしかたを出す（「更新」は出さない）", () => {
+    const history = new NoticeHistory("host", memoryStorage());
+    history.observeWebUpdate(status({ state: "needsHost", latestVersion: "0.3.0", requiredHost: "0.28.0", hostVersion: "0.27.0" }), 100);
+    const [row] = webRows(history);
+    expect(row).toMatchObject({
+      state: "hostUpdateNeeded", title: "Web クライアント 0.3.0 にはホストの更新が必要です",
+      body: "tailii-host 0.28.0 以降が必要です（いまは 0.27.0）。ホストで「npx tailii-host@latest web」を実行すると更新できます。",
+    });
+    expect(row?.canUpdate).toBeUndefined();
+  });
+
+  it("最新になったら、出していた「新しい版があります」の行を消す", () => {
+    const history = new NoticeHistory("host", memoryStorage());
+    history.observeWebUpdate(status({ state: "available", latestVersion: "0.3.0" }), 100);
+    history.observeWebUpdate(status({ version: "0.3.0" }), 200);
+    expect(webRows(history).filter(row => row.state === "available")).toEqual([]);
+  });
+
+  it("「更新」「再試行」のボタンは、Web クライアントのいちばん新しい行に出る", () => {
+    const history = new NoticeHistory("host", memoryStorage());
+    history.observeWebUpdate(status({ state: "ready", latestVersion: "0.3.0" }), 100);
+    const [available] = webRows(history);
+    expect(offersUpdateAction(available!, available!.id)).toBe(true);
+    // 同じ対象にもっと新しい行があるときは、古い行には出さない。
+    expect(offersUpdateAction(available!, "another-row")).toBe(false);
+
+    history.observeWebUpdate(status({ state: "failed", latestVersion: "0.3.0", error: "時間切れ" }), 200);
+    const failed = webRows(history).find(row => row.state === "failed")!;
+    expect(offersUpdateAction(failed, failed.id)).toBe(true);
+  });
+
+  it("ホストの更新が要る行・更新中・更新済みの行にはボタンを出さない", () => {
+    const history = new NoticeHistory("host", memoryStorage());
+    history.observeWebUpdate(status({ state: "needsHost", latestVersion: "0.3.0", requiredHost: "0.28.0" }), 100);
+    const [needsHost] = webRows(history);
+    expect(offersUpdateAction(needsHost!, needsHost!.id)).toBe(false);
+
+    history.observeWebUpdate(status({ state: "updating", latestVersion: "0.3.0" }), 200);
+    const updating = webRows(history).find(row => row.state === "updating")!;
+    expect(offersUpdateAction(updating, updating.id)).toBe(false);
+  });
+
+  it("ホストとアプリの行には、画面から始めるボタンを出さない", () => {
+    const row = { id: "r", kind: "update" as const, title: "", timestamp: 1, unread: false, canUpdate: true, state: "available" as const };
+    expect(offersUpdateAction({ ...row, target: "host" }, "r")).toBe(false);
+    expect(offersUpdateAction({ ...row, target: "app" }, "r")).toBe(false);
+    expect(offersUpdateAction({ ...row, target: "claude" }, "r")).toBe(true);
+  });
+
+  it("見張り役なしの起動では行を出さない", () => {
+    const history = new NoticeHistory("host", memoryStorage());
+    history.observeWebUpdate(status({ supervised: false, state: "available", latestVersion: "0.3.0" }), 100);
+    expect(webRows(history)).toEqual([]);
   });
 });

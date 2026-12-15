@@ -43,6 +43,12 @@ tailscale serve --bg http://127.0.0.1:47832
 
 WebSocket requests from `https://*.ts.net` origins are allowed without extra flags.
 
+### Updates
+
+When started through `npx tailii-host web`, the web client updates itself. A new version is swapped in at startup, and while it is running whenever no browser is connected. If a new version appears while a browser is connected, an Update action shows up in Notices (the bell). Versions that the host version cannot run are not installed; Notices says the host needs an update instead.
+
+Turn automatic updates off under Preferences → Web Client Updates, or with `npx tailii-host web --no-auto-update`. After a swap, pages left open reload on their own (a page with unsent text waits until the text is gone).
+
 ### Standalone launch and demo mode
 
 If `tailii-host` (v0.26.0+ recommended) is already on your `PATH`, you can run `tailii-web` directly:
@@ -50,6 +56,8 @@ If `tailii-host` (v0.26.0+ recommended) is already on your `PATH`, you can run `
 ```sh
 npx tailii-web --port 47832
 ```
+
+A standalone launch does not update itself (run `npx tailii-web@latest` to fetch a newer version).
 
 To inspect the UI without connecting to a host, click the connection badge in the top bar and switch to **Demo mode**. Sample sessions, approvals, review cards, and API responses run locally in the browser.
 

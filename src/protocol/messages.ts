@@ -358,6 +358,23 @@ export interface TailiiBotResult {
   notices?: TailiiBotNotice[];
 }
 
+/** Web サーバーが知らせる、自分の版と更新の状態（エンジンではなく Web サーバーが送る）。 */
+export interface WebUpdateStatus {
+  type: "web_update_status";
+  v: number;
+  /** 動いている Web サーバーの版。 */
+  version: string;
+  /** 見張り役（`tailii web`）がいて、画面から更新を頼めるか。 */
+  supervised: boolean;
+  autoUpdate: boolean;
+  state: "current" | "available" | "ready" | "updating" | "failed" | "needsHost";
+  latestVersion?: string;
+  requiredHost?: string;
+  hostVersion?: string;
+  error?: string;
+  updatedFrom?: string;
+}
+
 export type ControlMessage =
   | import("./apiAgentWire").ApiAgentWireMessage
   | import("./apiAgentHandoff").ApiAgentHandoffMessage
@@ -409,6 +426,9 @@ export type ControlMessage =
   | { type: "claude_update_request"; v: number; id: string; action: "check" | "install" }
   | { type: "claude_update_response"; v: number; id: string; update: CodexUpdateInfo }
   | { type: "host_update_request"; v: number; id: string; version: string; integrity?: string }
+  | WebUpdateStatus
+  | { type: "web_update_request"; v: number; action: "apply" }
+  | { type: "web_update_request"; v: number; action: "set_auto"; autoUpdate: boolean }
   | { type: "host_update_response"; v: number; id: string; status: HostUpdateStatus; error?: string | null }
   | { type: "remote_pending"; v: number; id: string; session: string; kind: RemotePendingKind; tool?: string; summary: string }
   | { type: "remote_pending_cleared"; v: number; id: string; session: string; kind: RemotePendingKind }

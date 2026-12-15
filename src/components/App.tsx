@@ -612,7 +612,12 @@ export function App(props: { store: AppStore }) {
                 />
               </Match>
               <Match when={current.name === "settings"}>
-                <SettingsSheet audio={audio} onOpenAuth={() => { setAuthOpen(true); void audio.playSfx("sheetOpen"); }} />
+                <SettingsSheet
+                  audio={audio}
+                  onOpenAuth={() => { setAuthOpen(true); void audio.playSfx("sheetOpen"); }}
+                  webUpdate={connected() ? store.webUpdate() : undefined}
+                  onSetWebAutoUpdate={store.setWebAutoUpdate}
+                />
               </Match>
               <Match when={current.name === "usage"}>
                 <AccountUsageSheet
@@ -660,10 +665,12 @@ export function App(props: { store: AppStore }) {
                         if (!connected()) return false;
                         if (row.target === "claude") return !!store.hello()?.claudeUpdate && !store.cliUpdatePending().has("claude");
                         if (row.target === "codex") return !!store.hello()?.codexUpdate && !store.cliUpdatePending().has("codex");
+                        if (row.target === "web") return !!store.webUpdate()?.supervised && store.webUpdate()?.state !== "updating";
                         return false;
                       }}
                       onUpdate={(row) => {
                         if (row.target === "claude" || row.target === "codex") store.requestUpdate(row.target);
+                        else if (row.target === "web") store.applyWebUpdate();
                       }}
                       onPreferences={() => {
                         openPreferences(true);

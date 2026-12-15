@@ -7,6 +7,7 @@ import {
   type SavedFilterTab,
 } from "../domain/filterTabs";
 import { NoticeHistory, type NoticeCategory, type NoticeDisplay, type NoticeKind } from "../domain/notices";
+import { createVersionReloader } from "../domain/webVersion";
 import {
   defaultSessionFilters, deriveKyubiTailSlots, filterSessions, matchesSessionFilter, normalizeSearchResult,
   normalizeSessionList, PinTracker, readStored, SessionActivity, UnreadTracker, writeStored,
@@ -14,7 +15,7 @@ import {
 } from "../domain/sessionFilters";
 import type {
   AccountUsageScope, ChannelHello, ClaudeSessionInfo, CodexUpdateInfo, ControlMessage,
-  MessageOf, RemotePendingSnapshotItem, SessionInfo, SessionSearchResult,
+  MessageOf, RemotePendingSnapshotItem, SessionInfo, SessionSearchResult, WebUpdateStatus,
 } from "../protocol/messages";
 import {
   fetchAccountUsage, resolveDefaultWsUrl, WireRequestError, WsClient, type ConnectionStatus, type SocketLike,
@@ -140,6 +141,9 @@ export function createAppStore(options: StoreOptions = {}) {
   const [usageError, setUsageError] = createSignal<string>();
   const [cliUpdates, setCliUpdates] = createSignal<Partial<Record<Agent, CodexUpdateInfo>>>({});
   const [cliUpdatePending, setCliUpdatePending] = createSignal<ReadonlySet<Agent>>(new Set<Agent>());
+  // Web サーバー自身の版と更新の状態（エンジンではなく Web サーバーが知らせる）。
+  const [webUpdate, setWebUpdate] = createSignal<WebUpdateStatus | undefined>();
+  const versionReloader = createVersionReloader();
   const [bodySearch, setBodySearch] = createSignal<BodySearch>({ items: [], loading: false, query: "" });
   const [noticeRevision, setNoticeRevision] = createSignal(0);
   const newSessionSocket = () => !demoMode && online ? client : undefined;
@@ -474,6 +478,23 @@ export function createAppStore(options: StoreOptions = {}) {
     touchNotices();
   }
 
+  /** Web クライアントを新しい版へ入れ替える（Web サーバーが終了し、見張り役が入れ替えて起動し直す）。 */
+  function applyWebUpdate(): void {
+    const status = webUpdate();
+    if (!online || !client || !status?.supervised || status.state === "updating") return;
+    noticeHistory.recordUpdate({ target: "web", state: "updating", version: status.latestVersion, start: "manual" });
+    setWebUpdate({ ...status, state: "updating" });
+    touchNotices();
+    client.send({ type: "web_update_request", v: 1, action: "apply" });
+  }
+
+  function setWebAutoUpdate(autoUpdate: boolean): void {
+    const status = webUpdate();
+    if (!online || !client || !status?.supervised) return;
+    setWebUpdate({ ...status, autoUpdate });
+    client.send({ type: "web_update_request", v: 1, action: "set_auto", autoUpdate });
+  }
+
   function requestUpdate(agent: Agent, action: "check" | "apply" = "apply"): void {
     if (demoMode) {
       if (action === "check") return;
@@ -637,6 +658,13 @@ export function createAppStore(options: StoreOptions = {}) {
       case "claude_update_response":
       case "codex_update_response":
         publishUpdate(message.type === "claude_update_response" ? "claude" : "codex", message.update);
+        break;
+      case "web_update_status":
+        setWebUpdate(message);
+        noticeHistory.observeWebUpdate(message);
+        touchNotices();
+        // サーバーが新しい版へ入れ替わっていたら、開いたままの古い画面を読み込み直す。
+        versionReloader.observe(message.version);
         break;
       case "auth_flow_event":
         auth.ingestEvent(message.flow);
@@ -1225,7 +1253,7 @@ export function createAppStore(options: StoreOptions = {}) {
     start, dispose, setDemo, connect, disconnect, resetUrl, setFilters, setQuery,
     applyFilterTab, saveFilterTab, updateFilterTab, renameFilterTab, removeFilterTab,
     searchBody, openDetail, closeDetail, togglePin, markRead, clearSessionCache, killSession, deleteConversation, renameSession,
-    refreshUsage, requestUpdate, auth, chat, newSessionSocket, registerNewSession,
+    refreshUsage, requestUpdate, webUpdate, applyWebUpdate, setWebAutoUpdate, auth, chat, newSessionSocket, registerNewSession,
   };
 }
 

@@ -378,6 +378,22 @@ describe("Web サーバーの実ソケット統合", () => {
     return server;
   }
 
+  /**
+   * エンジンからの最初の行を待つ。接続直後に Web サーバー自身が送る版の知らせ（`web_update_status`）は読み飛ばす。
+   * 取りこぼさないよう、open の完了を待つ前に呼ぶ。
+   */
+  function firstEngineMessage(ws: WebSocket): Promise<string> {
+    return new Promise((done) => {
+      const listener = (data: Buffer) => {
+        const text = data.toString();
+        if (text.includes('"web_update_status"')) return;
+        ws.off("message", listener);
+        done(text);
+      };
+      ws.on("message", listener);
+    });
+  }
+
   function waitForClose(ws: WebSocket): Promise<number> {
     return new Promise((done) => ws.once("close", done));
   }
@@ -427,6 +443,7 @@ describe("Web サーバーの実ソケット統合", () => {
     const messages: string[] = [];
     const received = new Promise<void>((done) => {
       ws.on("message", (message) => {
+        if (message.toString().includes('"web_update_status"')) return;
         messages.push(message.toString());
         if (messages.length === 2) done();
       });
@@ -436,6 +453,49 @@ describe("Web サーバーの実ソケット統合", () => {
     ws.send('{"x":"狸"}\r\n\n{"y":2}');
     await received;
     expect(messages).toEqual(['{"x":"狸"}', '{"y":2}']);
+  });
+
+  it("つないだ画面へ自分の版を知らせ、見張り役つきなら画面からの「更新」で入れ替えを頼む", async () => {
+    const statusPath = join(temporary, "web-update.json");
+    const settingsPath = join(temporary, "web-settings.json");
+    await writeFile(statusPath, JSON.stringify({ v: 1, state: "available", latestVersion: "9.9.9" }));
+    const restartRequested = vi.fn();
+    const engineLines: string[] = [];
+    const { port } = await start({
+      updateStatusPath: statusPath,
+      updateSettingsPath: settingsPath,
+      onRestartRequested: restartRequested,
+      createEngine: async ({ input }) => {
+        for await (const chunk of input) engineLines.push(String(chunk));
+      },
+    });
+    const ws = connect(port, `http://127.0.0.1:${port}`);
+    const messages: Array<Record<string, unknown>> = [];
+    ws.on("message", (data) => messages.push(JSON.parse(data.toString()) as Record<string, unknown>));
+    await once(ws, "open");
+
+    await expect.poll(() => messages[0]).toMatchObject({
+      type: "web_update_status", version: "test-version", supervised: true, autoUpdate: true, state: "available", latestVersion: "9.9.9",
+    });
+
+    ws.send(JSON.stringify({ type: "web_update_request", v: 1, action: "set_auto", autoUpdate: false }));
+    await expect.poll(() => messages.at(-1)).toMatchObject({ autoUpdate: false });
+    expect(JSON.parse(await readFile(settingsPath, "utf8"))).toEqual({ v: 1, autoUpdate: false });
+
+    ws.send(JSON.stringify({ type: "web_update_request", v: 1, action: "apply" }));
+    await expect.poll(() => restartRequested.mock.calls.length).toBe(1);
+    expect(messages.at(-1)).toMatchObject({ state: "updating" });
+    // 更新の依頼は Web サーバーあて。エンジンへは流さない。
+    expect(engineLines.join("")).not.toContain("web_update_request");
+  });
+
+  it("見張り役なしの起動では、版だけを知らせる", async () => {
+    const { port } = await start();
+    const ws = connect(port, `http://127.0.0.1:${port}`);
+    const [data] = await once(ws, "message");
+    expect(JSON.parse(data.toString())).toEqual({
+      type: "web_update_status", v: 1, version: "test-version", supervised: false, autoUpdate: false, state: "current",
+    });
   });
 
   it("バイナリを受け取ると 1003 で切断する", async () => {
@@ -502,8 +562,7 @@ process.stdout.write(JSON.stringify({ pid: process.pid }) + "\\n");
     });
     const ws = connect(running.port, `http://127.0.0.1:${running.port}`);
     // エンジンが接続直後に送るため、open の完了を待つ前に購読する。
-    const [data] = await once(ws, "message");
-    const { pid } = JSON.parse(data.toString()) as { pid: number };
+    const { pid } = JSON.parse(await firstEngineMessage(ws)) as { pid: number };
     const closed = waitForClose(ws);
     ws.close();
     await closed;
@@ -573,8 +632,7 @@ process.stdout.write(JSON.stringify({ pid: process.pid }) + "\\n");
 
     for (let attempt = 0; attempt < 2; attempt++) {
       const ws = connect(port, `http://127.0.0.1:${port}`);
-      const [data] = await once(ws, "message");
-      const msg = JSON.parse(data.toString()) as { type: string; thumbnail: string };
+      const msg = JSON.parse(await firstEngineMessage(ws)) as { type: string; thumbnail: string };
       expect(msg.type).toBe("image_available");
       expect(msg.thumbnail).toBe(pngBase64);
       const closed = waitForClose(ws);

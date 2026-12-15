@@ -15,6 +15,7 @@ import { createImageThumbnailRelay, type ImageThumbnailRelay } from "./imageThum
 import { createMediaStreamRegistry } from "./mediaStreamRelay.js";
 import { relayReviewDrawing } from "./reviewDrawingRelay.js";
 import { createTunnelProxyRegistry } from "./tunnelProxy.js";
+import { createUpdateBridge } from "./updateBridge.js";
 
 export const DEFAULT_WEB_PORT = 47832;
 export const WEB_HOST = "127.0.0.1";
@@ -395,6 +396,11 @@ interface WebServerOptions extends HostEngineOptions, OriginOptions {
   apiUploadDirectory?: string;
   imageThumbnails?: ImageThumbnailRelay;
   makeHeicThumbnail?: (filePath: string) => Promise<string | undefined>;
+  /** 自動更新: 見張り役（tailii-host）が書く状態と、設定のファイル。どちらも渡されたときだけ見張り役つきとして動く。 */
+  updateStatusPath?: string;
+  updateSettingsPath?: string;
+  /** 自動更新: 入れ替えのために終了してよい、と決まったときに呼ばれる。 */
+  onRestartRequested?: () => void;
 }
 
 interface RunningWebServer {
@@ -450,6 +456,15 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
   let listeningPort: number | undefined;
   const tunnelRegistry = createTunnelProxyRegistry(() => listeningPort);
   let closing = false;
+  const updateBridge = createUpdateBridge({
+    version,
+    ...(options.updateStatusPath && options.updateSettingsPath && options.onRestartRequested
+      ? { statusPath: options.updateStatusPath, settingsPath: options.updateSettingsPath }
+      : {}),
+    clientCount: () => wsServer.clients.size,
+    requestRestart: () => options.onRestartRequested?.(),
+    log,
+  });
 
   const server = createServer((request, response) => {
     const pathname = requestPath(request.url ?? "");
@@ -608,6 +623,7 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
       );
       const mediaRelay = mediaRegistry.createConnectionRelay({ sendLine, signal: controller.signal });
       const tunnelRelay = tunnelRegistry.createConnectionRelay({ sendLine, signal: controller.signal });
+      const updates = updateBridge.createConnectionRelay({ sendLine, signal: controller.signal });
       const output = createNdjsonOutput(async (line) => {
         approvals.observeEngine(line);
         const transformed = await imageThumbnails.transformEngineLine(line, controller.signal);
@@ -651,6 +667,7 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
           && (!line.includes('"web_chat_upload_request"') || !chatUploads.fromBrowser(line))
           && (!line.includes('"web_media_token_request"') || !mediaRelay.fromBrowser(line))
           && (!line.includes('"web_tunnel_') || !tunnelRelay.fromBrowser(line))
+          && (!line.includes('"web_update_request"') || !updates.fromBrowser(line))
           && (!line.includes('"drawing"') || !relayReviewDrawing(line, drawings)));
         if (engineLines.length && !input.write(engineLines.join("\n") + "\n")) ws.pause();
       });
@@ -673,6 +690,8 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
         connections.delete(connection);
       });
       connections.add(connection);
+      // いまの版と更新の状態を、つないだ画面へすぐ知らせる。
+      updates.hello();
     });
   });
 
@@ -716,6 +735,7 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
     closing = true;
     clearInterval(heartbeat);
     clearInterval(uploadPrune);
+    updateBridge.close();
 
     const httpClosed = new Promise<void>((done, reject) => {
       server.close((error) => error ? reject(error) : done());

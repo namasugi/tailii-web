@@ -63,6 +63,7 @@ const HELLO = {
 const MESSAGE_TYPES = new Set<ControlMessageType>([
   "channel_hello", "host_notices", "codex_update_request", "codex_update_response",
   "claude_update_request", "claude_update_response", "host_update_request", "host_update_response",
+  "web_update_status", "web_update_request",
   "remote_pending", "remote_pending_cleared", "remote_pending_snapshot", "session_list_request",
   "session_list_response", "session_processing_state", "session_liveness_event", "pane_preview", "session_preview_watch",
   "account_usage_request", "account_usage_response", "claude_session_list_request",

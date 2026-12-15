@@ -1,6 +1,9 @@
 {
   "name": "tailii-web",
   "version": "0.2.0",
+  "tailii": {
+    "minHost": "0.27.0"
+  },
   "description": "Tailii Web — browser client for controlling Claude Code, Codex, and Antigravity sessions via tailii-host",
   "author": "Namasugi",
   "license": "MIT",

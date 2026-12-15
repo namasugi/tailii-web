@@ -10,6 +10,7 @@ import {
 } from "../audio/catalog";
 import { locale, setLocale, t, type Locale } from "../i18n/locale";
 import type { AudioEventTriggers, AudioStore } from "../stores/audioStore";
+import type { WebUpdateStatus } from "../protocol/messages";
 import { ApiIcon } from "./ApiIcon";
 import { UiIcon } from "./UiIcon";
 import "./settingsSheet.css";
@@ -17,6 +18,34 @@ import "./settingsSheet.css";
 export interface SettingsSheetProps {
   audio: AudioStore;
   onOpenAuth?: () => void;
+  /** Web サーバーの版と更新の状態。見張り役つき（`tailii web` から起動）のときだけ節を出す。 */
+  webUpdate?: WebUpdateStatus;
+  onSetWebAutoUpdate?: (autoUpdate: boolean) => void;
+}
+
+/** 設定の「Web クライアントの更新」の節に出す、いまの状態の 1 行。 */
+export function webUpdateSummary(status: WebUpdateStatus): string {
+  const latest = status.latestVersion ?? "";
+  switch (status.state) {
+    case "available":
+      return t(`新しい版 ${latest} があります。お知らせから更新できます。`, `Version ${latest} is available. Update from Notices.`);
+    case "ready":
+      return t(
+        `新しい版 ${latest} を取得済みです。どの画面もつないでいないときに入れ替えます。`,
+        `Version ${latest} is downloaded and will be swapped in when no browser is connected.`,
+      );
+    case "updating":
+      return t("更新しています…", "Updating…");
+    case "failed":
+      return t(`${latest || "新しい版"} への更新に失敗しました。お知らせから再試行できます。`, `Failed to update${latest ? " to " + latest : ""}. Retry from Notices.`);
+    case "needsHost":
+      return t(
+        `新しい版 ${latest} には tailii-host ${status.requiredHost ?? "?"} 以降が必要です。`,
+        `Version ${latest} requires tailii-host ${status.requiredHost ?? "?"} or later.`,
+      );
+    default:
+      return t("最新の版です。", "Up to date.");
+  }
 }
 
 const PREVIEW_SFX: readonly SfxId[] = [
@@ -384,6 +413,44 @@ export function SettingsSheet(props: SettingsSheetProps) {
             </Show>
           </div>
         </section>
+
+        <Show when={props.webUpdate?.supervised ? props.webUpdate : undefined}>
+          {(status) => (
+            <section class="settings-section" aria-labelledby="settings-web-update-heading">
+              <div class="settings-section-head">
+                <h3 id="settings-web-update-heading">
+                  <span class="mono settings-index" aria-hidden="true">04</span>
+                  {t("Web クライアントの更新", "Web Client Updates")}
+                </h3>
+                <button
+                  type="button"
+                  class="settings-switch"
+                  aria-pressed={status().autoUpdate ? "true" : "false"}
+                  aria-label={t("Web クライアントを自動で更新", "Update the web client automatically")}
+                  onClick={() => props.onSetWebAutoUpdate?.(!status().autoUpdate)}
+                >
+                  <span class="mono">{status().autoUpdate ? "AUTO" : "OFF"}</span>
+                </button>
+              </div>
+              <p class="settings-hint">
+                {status().autoUpdate
+                  ? t(
+                    "新しい版が出ると自動で入れ替えます。入れ替えるのは、起動するときと、どの画面もつないでいないときです。",
+                    "New versions are installed automatically, at startup and while no browser is connected.",
+                  )
+                  : t(
+                    "新しい版が出るとお知らせに出します。「更新」を押すと入れ替えます。",
+                    "New versions appear in Notices. Press Update to install.",
+                  )}
+              </p>
+              <p class="settings-hint">
+                <span class="mono">v{status().version}</span>
+                {" — "}
+                {webUpdateSummary(status())}
+              </p>
+            </section>
+          )}
+        </Show>
       </div>
     </section>
   );
