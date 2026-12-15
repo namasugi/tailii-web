@@ -1,6 +1,6 @@
 import type { KyubiTailSlot } from "../domain/sessionFilters";
 import { mouthAt, mouthBeats } from "./characterReaction";
-import { createTailRenderer } from "./drawTails";
+import { createTailRenderer, type TailLeapCue, type TailSwingPlan } from "./drawTails";
 import { createSideWalk, sideTailLayout, type WalkPose } from "./sideWalk";
 import { standingFloorRatio, walkSprite } from "./walkSprite";
 import type { KyubiRig } from "./kyubi-rig.mjs";
@@ -8,9 +8,24 @@ import {
   characterLayout, characterState, lookTowards, stagePoint, stageHeight, stageViewport, standingHipY, standingTailPositions, stanceLayout,
   type StagePending, type StagePoint, type StageViewport, type Stance, type TailPosition,
 } from "./stageLayout";
-import { pinFlickDurationSeconds, revealSwayDurationSeconds } from "./tailGeometry";
+import { leapDurationSeconds, pinFlickDurationSeconds, revealSwayDurationSeconds } from "./tailGeometry";
 
 export const kyubiAssetBase = `${import.meta.env.BASE_URL}kyubi/`;
+/** ためを保つ時間（秒）。会話を閉じる途中で開く動きを戻したとき、ここから先（ほどく部分）だけを見せる。 */
+const braceHoldSeconds = .45;
+
+/** 尻尾を一周させる指定。 */
+export interface TailSwingRun {
+  /** 1 で開く向き（0 → 1）、-1 で閉じる向き（1 → 0）。 */
+  direction: 1 | -1;
+  /** 振り始めにどれだけ逆へ引いてあるか。開くときは orbitWind、閉じるときは 0。 */
+  wind: number;
+  /** 一周にかける時間（ミリ秒）。 */
+  duration: number;
+  /** 九尾や会話の画面より前へ出た部分を描く先。会話の画面より上の層に置いた canvas。 */
+  canvas: HTMLCanvasElement;
+  onEnd: () => void;
+}
 
 export interface TailPinCue {
   key: string;
@@ -74,6 +89,10 @@ export function animateStage(
   let pointer: StagePoint | undefined;
   let interactionMs = 0;
   let pinReaction: { key: string; startedAt?: number } | undefined;
+  let leapReaction: { key: string; kind: "brace" | "land"; startedAt?: number } | undefined;
+  let swingRun: (TailSwingRun & {
+    key: string; progress: number; from: number; startedAt?: number; context: CanvasRenderingContext2D | null;
+  }) | undefined;
   let revealSway: { dragging: boolean; seconds: number } | undefined;
   let queuedVoiceText: string | undefined;
   let lastVoiceCueSeq: number | undefined;
@@ -119,6 +138,8 @@ export function animateStage(
     pointer = undefined;
     interactionMs = 0;
     pinReaction = undefined;
+    leapReaction = undefined;
+    endSwing(false);
     revealSway = undefined;
     speech = undefined;
     queuedVoiceText = undefined;
@@ -170,6 +191,23 @@ export function animateStage(
       if (seconds < pinFlickDurationSeconds) pinFlick = { key: pinReaction.key, seconds };
       else pinReaction = undefined;
     }
+    let leap: TailLeapCue | undefined;
+    let swingEnded = false;
+    if (swingRun) {
+      swingRun.startedAt ??= now;
+      const travelled = (now - swingRun.startedAt) / Math.max(1, swingRun.duration);
+      swingRun.progress = Math.max(0, Math.min(1, swingRun.from + swingRun.direction * travelled));
+      swingEnded = swingRun.direction > 0 ? swingRun.progress >= 1 : swingRun.progress <= 0;
+      leap = { key: swingRun.key, kind: "swing", progress: swingRun.progress, wind: swingRun.wind };
+    } else if (leapReaction) {
+      leapReaction.startedAt ??= now;
+      const seconds = (now - leapReaction.startedAt) / 1000;
+      // ためのあいだは、隣の尻尾のよけが収まるまで続ける。
+      const duration = leapReaction.kind === "brace" ? Math.max(leapDurationSeconds.brace, leapDurationSeconds.nudge)
+        : leapDurationSeconds.land;
+      if (seconds < duration) leap = { key: leapReaction.key, kind: leapReaction.kind, seconds };
+      else leapReaction = undefined;
+    }
     if (revealSway && revealSway.seconds >= revealSwayDurationSeconds) revealSway = undefined;
     // ドラッグ中は露出量に追従し、指を離した後はその形から揺れを収める。
     const revealSeconds = revealSway?.seconds;
@@ -196,14 +234,21 @@ export function animateStage(
     const focusKey = state.stance === "stand" ? state.keyboardTail : undefined;
     const tailsDrawn = tailRenderer?.draw(
       state.slots, positions, movingLayout, state.attention, elapsed, reduced, pinFlick, revealSeconds, sideTails?.sideTails, viewport,
-      focusKey,
+      focusKey, leap,
     );
     const focus = tailsDrawn && focusKey ? tailRenderer?.focusPoint() : undefined;
     display(focus ? { pose, positions, focus } : { pose, positions });
     if (tailsDrawn !== undefined) showTails(tailsDrawn);
     if (!tailsDrawn) {
       pinReaction = undefined;
+      leapReaction = undefined;
+      endSwing(false);
       revealSway = undefined;
+    }
+    // 手前へ出た部分を、会話の画面より上の層へ描く。振り終えたら、続きの芝居へ渡す。
+    if (swingRun) {
+      paintSwingFront();
+      if (swingEnded) endSwing(true, now);
     }
     if (turn >= .5) {
       smoothedVoiceMouth = 0;
@@ -211,7 +256,8 @@ export function animateStage(
       queuedVoiceText = undefined;
     }
     if (turn < .5 && canDrawRig() && rig) {
-      const attention = state.attention ?? (tailsDrawn ? pinFlick?.key : undefined);
+      // 留めた尻尾・開く尻尾のほうを見る。
+      const attention = state.attention ?? (tailsDrawn ? pinFlick?.key ?? leap?.key : undefined);
       const reaction = characterState(state.slots, positions, state.pending, attention, movingLayout.face);
       if (!reduced && pointer) reaction.look = lookTowards(movingLayout.face, pointer);
       if (pose?.lookAhead && !interacting) {
@@ -261,6 +307,45 @@ export function animateStage(
       }
     }
     requestDraw();
+  }
+
+  function paintSwingFront() {
+    const run = swingRun;
+    if (!run?.context || !tailRenderer || !viewport) return;
+    const { canvas, context } = run;
+    const frame = canvas.getBoundingClientRect();
+    const bounds = tails.getBoundingClientRect();
+    if (!frame.width || !frame.height || !bounds.width || !bounds.height) return;
+    const density = Math.min(globalThis.devicePixelRatio || 1, 2);
+    const width = Math.round(frame.width * density);
+    const height = Math.round(frame.height * density);
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
+    context.setTransform(1, 0, 0, 1, 0, 0);
+    context.clearRect(0, 0, width, height);
+    // 舞台の canvas と同じ座標の取り方で、画面全体の canvas に重ねる。
+    const sx = bounds.width / (viewport.right - viewport.left) * density;
+    const sy = bounds.height / stageHeight * density;
+    tailRenderer.drawFront(context, {
+      sx, sy, x: (bounds.left - frame.left) * density - viewport.left * sx, y: (bounds.top - frame.top) * density,
+    });
+  }
+
+  /** 振り回しを終える。settle が真なら続きの芝居（着地・ほどき）へ渡す。 */
+  function endSwing(settle: boolean, now?: number) {
+    const run = swingRun;
+    if (!run) return;
+    swingRun = undefined;
+    run.context?.setTransform(1, 0, 0, 1, 0, 0);
+    run.context?.clearRect(0, 0, run.canvas.width, run.canvas.height);
+    if (settle && run.direction < 0 && !reduced) {
+      // 閉じる向きで帰ってきたら、勢いのまま行き過ぎて揺れて収まる。
+      // 開く動きを途中で戻したときは、引いたままの姿からほどく。
+      leapReaction = run.wind > 0
+        ? { key: run.key, kind: "brace", startedAt: (now ?? performance.now()) - braceHoldSeconds * 1000 }
+        : { key: run.key, kind: "land" };
+    }
+    run.onEnd();
   }
 
   function requestDraw() {
@@ -401,6 +486,51 @@ export function animateStage(
       redraw();
     },
     tailAt: (x: number, y: number) => tailRenderer?.hit(x, y),
+    /** その尻尾をいま描いていて、芝居をさせられるか。 */
+    hasTail: (key: string) => !reduced && active() && !!tailRenderer?.has(key),
+    /** 会話を開く前のためを始める。"rest" は芝居をやめて普段の形へ戻す。 */
+    leap(key: string, kind: "brace" | "rest") {
+      if (kind === "rest") {
+        if (leapReaction?.key === key) leapReaction = undefined;
+        if (swingRun?.key === key) endSwing(false);
+      } else {
+        if (reduced || !active() || !tailRenderer || !state?.slots.some(({ item }) => item.key === key)) return;
+        leapReaction = { key, kind };
+      }
+      redraw();
+    },
+    /** 一周ぶんの外形を、画面の座標で先に求める。会話の画面の切り抜きに使う。 */
+    swingPlan(key: string, count: number, wind: number): TailSwingPlan | undefined {
+      const plan = tailRenderer?.planSwing(key, count, wind);
+      const bounds = tails.getBoundingClientRect();
+      if (!plan || !bounds.width || !bounds.height || !tails.clientWidth || !tails.clientHeight) return;
+      const scaleX = bounds.width / tails.clientWidth;
+      const scaleY = bounds.height / tails.clientHeight;
+      return {
+        swing: plan.swing,
+        front: plan.front,
+        outlines: plan.outlines.map(outline => outline.map(({ x, y }) => ({ x: bounds.left + x * scaleX, y: bounds.top + y * scaleY }))),
+      };
+    },
+    /** 尻尾を一周させる。始められなければ false。 */
+    swing(key: string, run: TailSwingRun): boolean {
+      if (reduced || !active() || !tailRenderer?.has(key)) return false;
+      endSwing(false);
+      if (leapReaction?.key === key) leapReaction = undefined;
+      swingRun = { ...run, key, progress: run.direction > 0 ? 0 : 1, from: run.direction > 0 ? 0 : 1, context: run.canvas.getContext("2d") };
+      redraw();
+      return true;
+    },
+    /** 振り回している途中で向きを反転する。残りの時間（ミリ秒）を返す。 */
+    reverseSwing(key: string): number | undefined {
+      const run = swingRun;
+      if (!run || run.key !== key) return;
+      run.direction = run.direction > 0 ? -1 : 1;
+      run.from = run.progress;
+      run.startedAt = undefined;
+      redraw();
+      return (run.direction > 0 ? 1 - run.progress : run.progress) * run.duration;
+    },
     point(clientX: number, clientY: number) {
       if (reduced) return;
       pointer = stagePoint(tails.getBoundingClientRect(), clientX, clientY);
@@ -437,6 +567,8 @@ export function animateStage(
       }
       const reactingKey = pinReaction?.key;
       if (reactingKey !== undefined && !next.slots.some(({ item }) => item.key === reactingKey)) pinReaction = undefined;
+      const leapingKey = leapReaction?.key;
+      if (leapingKey !== undefined && !next.slots.some(({ item }) => item.key === leapingKey)) leapReaction = undefined;
       if (!next.slots.length) revealSway = undefined;
       const cue = next.pinCue;
       if (state && cue && cue !== state.pinCue && !reduced && active() && tailRenderer

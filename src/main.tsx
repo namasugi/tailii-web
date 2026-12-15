@@ -1,10 +1,16 @@
 import { render } from "@solidjs/web";
 import { App } from "./components/App";
 import { syncDocumentLang, t } from "./i18n/locale";
+import { trackPressOrigin } from "./motion/origin";
+import { bindPressFeedback } from "./motion/press";
+import { installSpringTokens } from "./motion/spring";
 import { createAppStore } from "./stores/appStore";
 import "./styles.css";
 
 syncDocumentLang();
+installSpringTokens(document.documentElement);
+const stopPressOrigin = trackPressOrigin();
+const stopPressFeedback = bindPressFeedback();
 
 const root = document.getElementById("root");
 if (!root) throw new Error(t("Tailii の描画先がありません。", "Tailii mount root element was not found."));
@@ -25,5 +31,7 @@ if (import.meta.hot) {
   import.meta.hot.dispose(() => {
     dispose();
     store.dispose();
+    stopPressOrigin();
+    stopPressFeedback();
   });
 }

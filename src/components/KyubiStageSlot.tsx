@@ -9,6 +9,9 @@ import {
   readStance, saveStance, stageHeight, stageWidth, stanceLayout, stances, tailPositions,
   type StagePending, type Stance,
 } from "../kyubi/stageLayout";
+import { createBandMotion } from "../motion/bandMotion";
+import { announceTailOpen, registerTailStage } from "../motion/tailOrigin";
+import { Ticker } from "../motion/Ticker";
 import { sessionRecoveryText } from "./sessionRecovery";
 
 export interface KyubiStageProps {
@@ -94,6 +97,13 @@ export function KyubiStageSlot(props: KyubiStageProps) {
   let tailCanvas!: HTMLCanvasElement;
   let characterCanvas!: HTMLCanvasElement;
   let ground!: HTMLDivElement;
+  let stageSection: HTMLElement | undefined;
+  const band = createBandMotion(() => stageSection);
+  createEffect(
+    () => props.pending && `${props.pending.kind}:${props.pending.session}:${props.pending.id}`,
+    (key) => band.sync(key),
+  );
+  onCleanup(band.dispose);
   let walkImageLoaded = false;
   let animation: ReturnType<typeof animateStage> | undefined;
   const switchStance = () => {
@@ -104,6 +114,19 @@ export function KyubiStageSlot(props: KyubiStageProps) {
   };
 
   props.revealRef?.((phase) => animation?.reveal(phase));
+  // 尻尾から会話を開くとき、会話の画面が尻尾の外形と芝居の入口を使えるようにする。
+  onCleanup(registerTailStage({
+    has: (key) => !!animation?.hasTail(key),
+    brace: (key) => animation?.leap(key, "brace"),
+    rest: (key) => animation?.leap(key, "rest"),
+    plan: (key, count, wind) => animation?.swingPlan(key, count, wind),
+    swing: (key, run) => !!animation?.swing(key, run),
+    reverse: (key) => animation?.reverseSwing(key),
+  }));
+  const openFromTail = (item: SessionListItem) => {
+    announceTailOpen(item.key);
+    props.onOpen(item);
+  };
   createEffect(
     () => ({
       stance: stance(), slots: slots(), positions: positions(), attention: attention(), keyboardTail: keyboardTail(), poseFocused: poseFocused(),
@@ -124,14 +147,14 @@ export function KyubiStageSlot(props: KyubiStageProps) {
   onCleanup(() => animation?.dispose());
 
   return (
-    <section class="kyubi-stage" aria-label={t("九尾の会話", "Kyubi sessions")}>
+    <section class="kyubi-stage" ref={stageSection} aria-label={t("九尾の会話", "Kyubi sessions")}>
       <div class="kyubi-display"
         data-stance={stance()}
         onClick={(event) => {
           if (event.target !== tailCanvas) return;
           const tail = animation?.tailAt(event.clientX, event.clientY);
           const current = tail && slots().find(({ item }) => item.key === tail.item.key);
-          if (current) props.onOpen(current.item);
+          if (current) openFromTail(current.item);
         }}
         onPointerDown={(event) => {
           if (event.isPrimary) animation?.point(event.clientX, event.clientY);
@@ -163,7 +186,7 @@ export function KyubiStageSlot(props: KyubiStageProps) {
             `${props.total}件中${slots().length}件を九尾に表示`,
             `Showing ${slots().length} of ${props.total} sessions on Kyubi`,
           )}>
-            {String(slots().length).padStart(2, "0")} / {props.total}
+            <Ticker value={String(slots().length).padStart(2, "0")} /> / <Ticker value={props.total ?? 0} />
           </span>
         </Show>
         <div aria-hidden="true" class="kyubi-outline">九<br />尾</div>
@@ -229,7 +252,7 @@ export function KyubiStageSlot(props: KyubiStageProps) {
                     onPointerLeave={() => { if (hovered() === key) setHovered(undefined); }}
                     onFocus={(event) => setFocused({ key, keyboard: event.currentTarget.matches(":focus-visible") })}
                     onBlur={() => { if (focused()?.key === key) setFocused(undefined); }}
-                    onClick={() => props.onOpen(slot().item)}
+                    onClick={() => openFromTail(slot().item)}
                   >
                     <span class="tail-number" aria-hidden="true">{String(slot().number).padStart(2, "0")}</span>
                     <span class="tail-title" aria-hidden="true">{slot().item.title}</span>

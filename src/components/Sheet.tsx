@@ -1,6 +1,9 @@
 import { createSignal, onSettled, useContext } from "solid-js";
 import { Portal, type JSX } from "@solidjs/web";
 import { t } from "../i18n/locale";
+import { createPressOrigin } from "../motion/origin";
+import { playSheetMorph, type MorphOrigin, type SheetMorph } from "../motion/sheetMorph";
+import { springCurve } from "../motion/spring";
 import { SheetContext } from "./sheetContext";
 import { bindSheetSwipe } from "./sheetSwipe";
 
@@ -20,6 +23,11 @@ export interface SheetProps {
   swipeDownToDismiss?: "header" | "when-body-fits";
   skipHistory?: boolean;
   preventClose?: boolean;
+  /**
+   * 開いた元の部品。そこから開いてそこへ閉じる。開くときと閉じるときに 1 回ずつ呼ぶ。
+   * 省くと、直前に押した部品を元にする。false なら元の部品を使わず、既定の入り方にする。
+   */
+  origin?: (() => MorphOrigin | undefined) | false;
 }
 
 const openSheets: HTMLDialogElement[] = [];
@@ -67,6 +75,9 @@ export function Sheet(props: SheetProps) {
   let unregisterHistory: (() => void) | undefined;
   let previewingBackground = false;
   let revealedBackground = false;
+  let morph: SheetMorph | undefined;
+  const pressOrigin = createPressOrigin();
+  const sheetOrigin = () => props.origin === false ? undefined : (props.origin ?? pressOrigin)();
   const context = useContext(SheetContext);
   const revealBackground = context?.revealBackground;
 
@@ -128,9 +139,32 @@ export function Sheet(props: SheetProps) {
     }
     header.inert = true;
     body.inert = true;
-    if (!swipe?.startExit()) dialog.dataset.motion = "exit";
+    // 指で払って閉じるときは、スタイル側のばねが終わるまで待つ。
+    let wait = Math.max(240, springCurve("close").duration + 60);
+    if (!swipe?.startExit()) {
+      wait = 240;
+      // 開く途中なら今の位置から巻き戻し、開き切っていれば元の部品へ閉じる。
+      const rewind = morph?.reverse();
+      if (rewind) {
+        void rewind.closed.then(finish);
+        wait = rewind.duration + 120;
+      } else {
+        morph?.finish();
+        // 既定の閉じ方（CSS）が先に始まらないよう、印を付けてから位置を測る。
+        dialog.dataset.morph = "";
+        morph = playSheetMorph({ dialog, header, body }, sheetOrigin(), "exit");
+        if (morph) {
+          dialog.dataset.morph = morph.kind ?? "";
+          void morph.done.then(finish);
+          wait = morph.duration + 120;
+        } else {
+          delete dialog.dataset.morph;
+        }
+      }
+      dialog.dataset.motion = "exit";
+    }
     // モーションが途中で無効になった場合や、背景タブに移った場合も閉じる。
-    timeout = setTimeout(finish, 240);
+    timeout = setTimeout(finish, wait);
     return true;
   }
 
@@ -144,10 +178,25 @@ export function Sheet(props: SheetProps) {
     if (!dialog?.isConnected) return;
     const active = document.activeElement;
     opener = props.returnFocus ?? (active instanceof HTMLElement ? active : undefined);
-    if (!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) dialog.dataset.motion = "enter";
+    const origin = sheetOrigin();
     dialog.showModal();
     openSheets.push(dialog);
     syncTopSheet();
+    // 元の部品が分かるときはそこから開く。分からないときは既定の入り方にする。
+    const entering = playSheetMorph({ dialog, header, body }, origin, "enter");
+    if (entering) {
+      morph = entering;
+      dialog.dataset.morph = entering.kind ?? "";
+      dialog.dataset.motion = "enter";
+      void entering.done.then(() => {
+        if (morph !== entering || closing) return;
+        morph = undefined;
+        delete dialog.dataset.morph;
+        if (dialog.dataset.motion === "enter") delete dialog.dataset.motion;
+      });
+    } else if (!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+      dialog.dataset.motion = "enter";
+    }
     if (!props.skipHistory) unregisterHistory = context?.registerHistory((immediate) => dismissWithMode(undefined, immediate));
     let bodyFitsRaf: number | undefined;
     const syncBodyFits = () => {
@@ -181,6 +230,8 @@ export function Sheet(props: SheetProps) {
       () => !closing && !props.preventClose && isTopSheet(dialog), dismiss,
       (progress) => {
         if (progress !== undefined) {
+          // 開く途中で引き始めたら、開き切った姿から指に付ける。
+          if (morph && !closing) morph.finish();
           if (!isLastSheet()) return;
           previewingBackground = true;
           revealBackground?.(progress);
@@ -198,6 +249,9 @@ export function Sheet(props: SheetProps) {
       clearTimeout(timeout);
       if (bodyFitsRaf !== undefined) cancelAnimationFrame(bodyFitsRaf);
       closing = undefined;
+      // 履歴の移動などで途中のまま片付けるときも、動きの後始末（舞台の尻尾を戻すなど）を済ませる。
+      morph?.finish();
+      morph = undefined;
       bodyResize?.disconnect();
       bodyMutation?.disconnect();
       swipe?.dispose();

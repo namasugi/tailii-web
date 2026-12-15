@@ -6,6 +6,7 @@ import {
   normalizeDirectImageOptions, type DirectApiConversation, type DirectApiSettings, type DirectApiTurn,
 } from "../domain/directApi";
 import { intlLocale, t } from "../i18n/locale";
+import { elementOrigin } from "../motion/origin";
 import {
   isDirectApiKeySource, type DirectApiImage, type DirectApiImageOptions, type DirectApiKeySource,
   type DirectApiOptions, type DirectApiProvider,
@@ -357,6 +358,7 @@ export function DirectApiSheet(props: Props) {
 
   return (
     <Sheet title={t("直接 API", "Direct API")} class="direct-api-sheet" onClose={props.onClose} returnFocus={props.opener} swipeToDismiss="header"
+      origin={() => elementOrigin(props.opener)}
       header={dismiss => <>
         <div class="direct-api-heading">
           <h2><i class="direct-api-emblem"><ApiIcon name="bolt" size={21} /></i>{t("直接 API", "Direct API")}</h2>

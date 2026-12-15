@@ -13,6 +13,7 @@ import { stripTerminalControls } from "../domain/panePreview";
 import { reviewReasonLabel } from "../domain/reviewCards";
 import type { SessionListItem } from "../domain/sessionFilters";
 import { t } from "../i18n/locale";
+import { createSessionOrigin } from "../motion/origin";
 import type { Decision, MessageOf, QuestionAnswer } from "../protocol/messages";
 import { validApiAgentConfig, type ApiAgentConfig } from "../protocol/apiAgentWire";
 import { isHandoffConversationId } from "../protocol/apiAgentHandoff";
@@ -54,6 +55,7 @@ export interface SessionDetailSheetProps {
 }
 
 export function SessionDetailSheet(props: SessionDetailSheetProps) {
+  const sessionOrigin = createSessionOrigin(() => props.item.key);
   const chat = props.store.chat;
   const [draft, setDraft] = createSignal("");
   const [attachments, setAttachments] = createSignal<PendingChatAttachment[]>([]);
@@ -440,6 +442,7 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
       onClose={props.onClose}
       swipeToDismiss
       skipHistory
+      origin={sessionOrigin}
       headerClass="sheet-header chat-topbar"
       header={(dismiss) => (
         <>
@@ -456,8 +459,8 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
               setShowControls(true);
             }}
           >
-            <h2 class="chat-topbar-title">{props.item.title}</h2>
-            <span class="chat-topbar-meta">
+            <h2 class="chat-topbar-title" data-morph-anchor="">{props.item.title}</h2>
+            <span class="chat-topbar-meta" data-morph-fade="">
               <SessionAgentMark agent={props.item.agent} />
               <Show when={props.item.api}><span class="chat-topbar-api">API</span></Show>
               <Show when={props.item.cwd}>
@@ -468,7 +471,7 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
               </Show>
             </span>
           </button>
-          <div class="chat-topbar-actions">
+          <div class="chat-topbar-actions" data-morph-fade="">
             <button type="button" class="action-button chat-pin" aria-pressed={props.item.pinned ? "true" : "false"}
               aria-label={pinLabel()} title={pinLabel()} onClick={() => {
                 const pinned = props.store.togglePin(props.item);

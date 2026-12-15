@@ -78,6 +78,7 @@ input:not([type="radio"]) {
 }
 a { color: var(--run); }
 .mono { font-family: var(--mono-font); font-variant-numeric: tabular-nums; }
+.ticker { display: inline-block; }
 .muted { color: var(--muted); }
 .icon-button { position: relative; min-width: 44px; padding: 0 6px; font-size: 20px; }
 .icon-button:hover, .session-row:hover, .notice-summary:hover { background: var(--surface-live); }
@@ -278,7 +279,7 @@ a { color: var(--run); }
   .app-bottom-action button:hover span { background: var(--you); color: var(--bg); }
 }
 body:has(.sheet[open]) .app-bottom-action { pointer-events: none; }
-body:has(.sheet[open]:not([data-motion="exit"]):not([data-swipe-dismiss][data-swipe])) .app-bottom-action { visibility: hidden; }
+body:has(.sheet[open]:not([data-motion="exit"]):not([data-morph][data-motion="enter"]):not([data-swipe-dismiss][data-swipe])) .app-bottom-action { visibility: hidden; }
 .app-bottom-action.direct-api-entry {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, .88fr);
@@ -798,7 +799,7 @@ button.approval-strip:focus-visible { outline-color: var(--bg); }
   --sheet-over-y: -2px;
 }
 .sheet[open][data-motion="enter"] {
-  animation: tailii-sheet-enter 225ms cubic-bezier(.2, .68, .28, 1) both;
+  animation: tailii-sheet-enter var(--spring-glide-ms, 225ms) var(--spring-glide, cubic-bezier(.2, .68, .28, 1)) both;
 }
 .sheet[open][data-motion="enter"]::backdrop {
   animation: tailii-backdrop-in 170ms ease-out both;
@@ -812,12 +813,45 @@ button.approval-strip:focus-visible { outline-color: var(--bg); }
 .sheet[open][data-motion="exit"]::backdrop {
   animation: tailii-backdrop-out 146ms ease-out both;
 }
+/* 元の部品から開くシートは、切り抜きと位置を motion/sheetMorph.ts が動かす。 */
+.sheet[open][data-morph][data-motion],
+.sheet[open][data-morph][data-motion] > .sheet-header > h2 { animation: none; }
+.sheet[open][data-morph][data-motion="enter"]::backdrop { animation: tailii-backdrop-in 260ms ease-out both; }
+.sheet[open][data-morph][data-motion="exit"]::backdrop { animation: tailii-backdrop-out 200ms ease-out both; }
+.sheet[open][data-morph] > :is([data-sheet-header], .sheet-body) { will-change: transform; }
+/* 尻尾から開く・尻尾へ閉じるとき。周りを暗くしない。九尾の後ろを通る尻尾も、手前を通る尻尾も、同じ明るさで見せる。 */
+.sheet[open][data-morph="tail"][data-motion]::backdrop { animation: none; background: transparent; }
+/* 九尾や会話の画面より前へ出た尻尾を描く canvas。会話の画面より上の層に置く。 */
+.tail-swing-front {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  overflow: hidden;
+  pointer-events: none;
+}
+.tail-swing-front::backdrop { display: none; }
+/* 元の部品の写し。シートの中身の下、シートの地の上に敷く。 */
+.morph-ghost {
+  position: absolute;
+  z-index: -1;
+  overflow: hidden;
+  pointer-events: none;
+  will-change: transform, opacity;
+}
+.morph-ghost > * { width: 100%; height: 100%; margin: 0; }
 .sheet[data-swipe-dismiss][data-swipe] { transform: translate3d(var(--sheet-swipe-x, 0px), var(--sheet-swipe-y, 0px), 0); }
 .sheet[data-swipe-dismiss][data-swipe="drag"]::backdrop {
   background-color: rgb(10 9 8 / calc(var(--sheet-backdrop-opacity) * var(--sheet-swipe-shade, 1)));
 }
-.sheet[data-swipe-dismiss]:is([data-swipe="return"], [data-swipe="exit"]) {
-  transition: transform 185ms cubic-bezier(.2, .72, .3, 1);
+/* 指を離したあと。戻るときは少し弾み、閉じるときは行き過ぎない。 */
+.sheet[data-swipe-dismiss][data-swipe="return"] {
+  transition: transform var(--spring-glide-ms, 185ms) var(--spring-glide, cubic-bezier(.2, .72, .3, 1));
+}
+.sheet[data-swipe-dismiss][data-swipe="exit"] {
+  transition: transform var(--spring-close-ms, 185ms) var(--spring-close, cubic-bezier(.2, .72, .3, 1));
 }
 .sheet[data-swipe-dismiss]:is([data-swipe="return"], [data-swipe="exit"])::backdrop { transition: background-color 185ms ease-out; }
 .sheet[data-swipe-dismiss][data-swipe="exit"] { transform: translate3d(calc(50vw + 50% + 1px), 0, 0); }
@@ -833,7 +867,6 @@ button.approval-strip:focus-visible { outline-color: var(--bg); }
 }
 @keyframes tailii-sheet-enter {
   from { transform: translate3d(var(--sheet-from-x), var(--sheet-from-y), 0) scale(.992); opacity: .64; }
-  72% { transform: translate3d(var(--sheet-over-x), var(--sheet-over-y), 0); opacity: 1; }
   to { transform: none; opacity: 1; }
 }
 @keyframes tailii-sheet-exit {

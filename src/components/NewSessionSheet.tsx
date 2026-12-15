@@ -10,6 +10,7 @@ import {
 } from "../domain/newSession";
 import type { SessionListItem } from "../domain/sessionFilters";
 import { t } from "../i18n/locale";
+import { elementOrigin } from "../motion/origin";
 import { validApiAgentConfig, type ApiAgentConfig } from "../protocol/apiAgentWire";
 import type { AppStore } from "../stores/appStore";
 import { ApiAgentConfigFields } from "./ApiAgentConfigFields";
@@ -260,6 +261,7 @@ export function NewSessionSheet(props: NewSessionSheetProps) {
   return (
     <Show when={props.open}>
       <Sheet class="new-session-sheet" title={t("新しい会話", "New Session")} swipeToDismiss swipeDownToDismiss="header"
+        origin={() => elementOrigin(document.querySelector<HTMLElement>(".app-bottom-action > button:first-child") ?? undefined)}
         dismissRef={close => { dismiss = close; }}
         actions={<Show when={store.demo()}><span class="new-session-demo">{t("デモ", "Demo")}</span></Show>}
         onClose={() => {

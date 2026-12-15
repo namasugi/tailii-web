@@ -15,16 +15,67 @@ const pinTipDelay = .09;
 export const pinFlickDurationSeconds = pinFlick.at(-1)![0] + pinTipDelay;
 export const revealSwayDurationSeconds = .52;
 
-function pinBendAt(time: number): number {
+type MotionCurve = readonly (readonly [seconds: number, value: number])[];
+
+function curveAt(curve: MotionCurve, time: number): number {
   if (time <= 0) return 0;
-  for (let index = 1; index < pinFlick.length; index++) {
-    const [end, target] = pinFlick[index]!;
+  for (let index = 1; index < curve.length; index++) {
+    const [end, target] = curve[index]!;
     if (time >= end) continue;
-    const [start, from] = pinFlick[index - 1]!;
+    const [start, from] = curve[index - 1]!;
     const t = (time - start) / (end - start);
     return from + (target - from) * t * t * (3 - 2 * t);
   }
   return 0;
+}
+
+function pinBendAt(time: number): number {
+  return curveAt(pinFlick, time);
+}
+
+// 会話を開く・閉じるときの尻尾の芝居。どれも付け根は動かさず、付け根を軸にした振りで作る。
+// brace: 振り回す前のため。振る向きと逆へ、奥へ引く。会話が開かなければ自分で戻る（量だけをここで決め、形は orbitTail が作る）。
+// land: 一周して戻ってきた着地。勢いのまま行き過ぎ、振り戻して、小さく揺れて収まる。
+// nudge: 隣の尻尾のよけ。少し遅れて外へ傾き、戻る。
+const leapCurves = {
+  brace: [[0, 0], [.11, 1], [.45, 1], [.62, 0]],
+  land: [[0, 0], [.08, 1], [.22, -.6], [.36, .3], [.48, -.12], [.6, 0]],
+  nudge: [[0, 0], [.13, 1], [.3, -.3], [.5, 0]],
+} as const satisfies Record<string, MotionCurve>;
+const leapTipDelay = .06;
+const leapNeighborDelay = .028;
+
+export type TailLeapKind = keyof typeof leapCurves;
+
+export interface TailLeap {
+  kind: "land" | "nudge";
+  seconds: number;
+  /** land のとき。振り回す向き（1 で時計回り、-1 で反時計回り）。 */
+  swing?: number;
+  /** nudge のとき。よける向き（-1 で左、1 で右）。 */
+  away?: number;
+  /** nudge のとき。開く尻尾から扇の順で何本ぶん離れているか。離れるほど遅れて小さく動く。 */
+  distance?: number;
+}
+
+/** 芝居が終わるまでの秒数。隣のよけは、いちばん遠い尻尾（8 本先）の遅れまで含める。 */
+export const leapDurationSeconds = {
+  brace: leapCurves.brace.at(-1)![0] + leapTipDelay,
+  land: leapCurves.land.at(-1)![0] + leapTipDelay,
+  nudge: leapCurves.nudge.at(-1)![0] + leapTipDelay + leapNeighborDelay * 8,
+} as const satisfies Record<TailLeapKind, number>;
+
+/** 時刻ごとの芝居の量。delay は毛先や隣の尻尾の遅れ（秒）。 */
+export function leapAmount(kind: TailLeapKind, seconds: number, delay = 0): number {
+  return curveAt(leapCurves[kind], seconds - delay);
+}
+
+/**
+ * 尻尾の向きから、振り回す向きを決める。倒れている側から先に下ろす（左へ倒れた尻尾は反時計回り、右へ倒れた尻尾は時計回り）。
+ * 下を通るあいだが手前なので、振り始めてすぐ九尾や一覧の手前へ出てくる。
+ */
+export function tailSwing(angle: number): 1 | -1 {
+  return angle > .01 ? 1 : -1;
 }
 
 export function tailRandom(index: number) {
@@ -53,6 +104,8 @@ const spineProfile = Array.from({ length: segments + 1 }, (_, index) => {
     pinBend: .02 + .31 * u ** 1.5,
     pinDelay: pinTipDelay * u,
     revealBend: u ** 1.8,
+    // 付け根も少し回り、毛先ほど大きく回る。
+    landTurn: .05 + .2 * u ** 1.4,
   };
 });
 
@@ -85,6 +138,10 @@ interface SpinePoint extends StagePoint {
   halfWidth: number;
   dx: number;
   dy: number;
+  /** その場所の写り方の倍率。手前へ来た尻尾は大きく写り、毛も同じだけ大きくなる。ふだんは 1。 */
+  scale: number;
+  /** 奥行き。正が手前、負が奥。ふだんは 0。 */
+  depth: number;
 }
 
 export function createTailMotion(index: number, state: TailState) {
@@ -94,7 +151,7 @@ export function createTailMotion(index: number, state: TailState) {
     speed: 0, cell: 0, initialPhase: 0, letteringPhase: 0, logY: tailRandom(index + 9) * 100,
     errorAt: -Infinity, still: false, sideBlend: 0, sweep: 0, sideRoot: { x: 0, y: 0 },
     spine: Array.from({ length: segments + 1 }, (): SpinePoint => (
-      { x: 0, y: 0, angle: 0, halfWidth: 0, dx: 0, dy: 0 }
+      { x: 0, y: 0, angle: 0, halfWidth: 0, dx: 0, dy: 0, scale: 1, depth: 0 }
     )),
   };
 }
@@ -104,6 +161,7 @@ export type TailMotion = ReturnType<typeof createTailMotion>;
 export function stepTail(
   tail: TailMotion, index: number, state: TailState, position: TailPosition, root: StagePoint,
   time: number, dt: number, still: boolean, pinSeconds?: number, revealSeconds?: number, sideTail?: SideTail,
+  leap?: TailLeap,
 ) {
   const { angle, width, length } = position;
   const settlingIntoRest = tail.sideBlend > 0 && tail.sideBlend < .08;
@@ -149,6 +207,11 @@ export function stepTail(
   const beckon = tail.beckon * (.5 - .5 * Math.cos(geometryTime * 2.6 + seed)) * -direction;
   const beckonLean = tail.beckon * .05 * Math.sin(geometryTime * 1.3);
   const idle = tail.idle * Math.sin(geometryTime * .8 + seed);
+  const leaping = !still && leap !== undefined;
+  const land = leaping && leap.kind === "land" ? leap : undefined;
+  const swing = leap?.swing ?? 1;
+  const nudgeDelay = leaping && leap.kind === "nudge" ? leapNeighborDelay * (leap.distance ?? 1) : 0;
+  const nudgeGain = leaping && leap.kind === "nudge" ? (leap.away ?? 0) * .1 / (1 + .35 * ((leap.distance ?? 1) - 1)) : 0;
   const halfWidth = width / 2 * (1 + .1 * tail.beckon);
   const baseLength = sideTail?.baseLength ?? length;
   const dl = baseLength / segments;
@@ -179,7 +242,10 @@ export function stepTail(
       + beckon * segment.beckon + beckonLean + idle * segment.idle
       + spike * segment.bristle * Math.sin(geometryTime * 43 + i * 1.7)
       + direction * reveal * segment.revealBend
-      - (flicking ? direction * segment.pinBend * pinBendAt(pinSeconds - segment.pinDelay) : 0);
+      - (flicking ? direction * segment.pinBend * pinBendAt(pinSeconds - segment.pinDelay) : 0)
+      // 戻ってきた勢い（振る向きと逆）のまま行き過ぎ、振り戻して収まる。
+      - (land ? swing * segment.landTurn * leapAmount("land", land.seconds, leapTipDelay * segment.revealBend) : 0)
+      + (nudgeGain ? nudgeGain * segment.revealBend * leapAmount("nudge", leap!.seconds, nudgeDelay + leapTipDelay * segment.revealBend) : 0);
     let px = x;
     let py = y;
     if (sideTail && sideBlend > 0) {
@@ -218,6 +284,8 @@ export function stepTail(
     point.y = py;
     point.angle = a;
     point.halfWidth = halfWidth * segment.width;
+    point.scale = 1;
+    point.depth = 0;
     x += Math.sin(a) * dl;
     y -= Math.cos(a) * dl;
   }
@@ -237,12 +305,122 @@ export function stepTail(
   }
 }
 
+/** 振り回しの姿勢。付け根を軸に、奥へ傾いた輪の上を回る。 */
+export interface TailOrbit {
+  /** 回った角度（ラジアン）。振る向きを正とする。負は、振る前に逆へ引いたため。 */
+  turn: number;
+  /** 長さの倍率。 */
+  stretch: number;
+  /** 毛先の遅れ（ラジアン）。付け根から毛先へ向かって大きくなり、尻尾がしなる。 */
+  lag: number;
+  /** 毛のふくらみ。太さに足す割合。 */
+  fluff: number;
+}
+
+/** 輪の傾き（sin）。上を通るあいだは奥、下を通るあいだは手前へ来る。 */
+const orbitTilt = .62;
+/** 見る位置までの距離。尻尾の長さに対する比。近いほど、手前へ来た毛先が大きく写る。 */
+const orbitCamera = 1.08;
+/** 振る前に逆へ引く角度（ラジアン）。 */
+export const orbitWind = .42;
+/** これより手前（奥行きが大きい）の部分は、九尾や会話の画面より前に描く。尻尾の長さに対する比。 */
+export const orbitFrontDepth = .03;
+/** 付け根からこの割合までは、いつも九尾の後ろに描く。 */
+export const orbitRootBehind = .16;
+
+/** ためのあいだの姿勢。seconds はためを始めてからの秒数。 */
+export function braceOrbit(seconds: number): TailOrbit {
+  const amount = leapAmount("brace", seconds);
+  return { turn: -orbitWind * amount, stretch: 1 - .06 * amount, lag: -.18 * amount, fluff: .04 * amount };
+}
+
+/**
+ * 一周のあいだの姿勢。progress は 0（振り始め）から 1（一周して戻ったところ）。
+ * wind は、振り始めにどれだけ逆へ引いてあるか（開くときは orbitWind、閉じるときは 0）。
+ */
+export function orbitPose(progress: number, wind = 0): TailOrbit {
+  const t = Math.max(0, Math.min(1, progress));
+  const ease = t * t * (3 - 2 * t);
+  const rise = Math.min(1, t / .18);
+  const fall = Math.max(0, (t - .82) / .18);
+  const reach = rise * rise * (3 - 2 * rise) * (1 - fall * fall * (3 - 2 * fall));
+  const ending = Math.max(0, Math.min(1, (t - .86) / .14));
+  return {
+    turn: -wind * (1 - ease) + 2 * Math.PI * ease,
+    stretch: 1 - .06 * (wind / orbitWind) * (1 - rise) + .5 * reach,
+    // いちばん速い真ん中でいちばんしなり、止まり際は遅れていた毛先が追い越す。
+    lag: -.18 * (wind / orbitWind) * (1 - rise) + .8 * 4 * t * (1 - t) - .14 * Math.sin(Math.PI * ending),
+    fluff: .04 * (wind / orbitWind) * (1 - rise) + .3 * reach,
+  };
+}
+
+/**
+ * stepTail が作った形を、付け根を軸に振り回した形へ書き換える。付け根は動かさない。
+ * 輪は奥へ傾いているので、上を通るあいだは小さく奥に、下を通るあいだは大きく手前に写る。
+ */
+export function orbitTail(tail: TailMotion, root: StagePoint, swing: number, orbit: TailOrbit): void {
+  const { spine } = tail;
+  const camera = orbitCamera * Math.max(1, tail.length);
+  // 向きは、動かす前後の接線の差だけ回す。動かさなければ、元の形とぴったり同じになる。
+  const tangent = (index: number) => {
+    const before = spine[Math.max(0, index - 1)]!;
+    const after = spine[Math.min(segments, index + 1)]!;
+    return Math.atan2(after.x - before.x, before.y - after.y);
+  };
+  const restTangents = spine.map((_, index) => tangent(index));
+  for (let index = 0; index <= segments; index++) {
+    const point = spine[index]!;
+    const offsetX = point.x - root.x;
+    const offsetY = point.y - root.y;
+    const distance = Math.hypot(offsetX, offsetY);
+    const bearing = Math.atan2(offsetX, -offsetY);
+    const u = index / segments;
+    const turned = bearing + swing * (orbit.turn - orbit.lag * u ** 1.5);
+    // 伸びるのは手前（下）を通るあいだだけ。奥を通るあいだは、舞台の中に収まる長さのままにする。
+    const near = Math.max(0, -Math.cos(turned));
+    const stretch = orbit.stretch > 1 ? 1 + (orbit.stretch - 1) * near : orbit.stretch;
+    const restDepth = -distance * orbitTilt * Math.cos(bearing);
+    const depth = -distance * stretch * orbitTilt * Math.cos(turned);
+    const scale = Math.max(.6, Math.min(7, (camera - restDepth) / Math.max(camera * .14, camera - depth)));
+    const reach = distance * stretch * scale;
+    point.x = root.x + Math.sin(turned) * reach;
+    point.y = root.y - Math.cos(turned) * reach;
+    // 毛がふくらむのも、手前を通るあいだだけ。
+    point.scale = scale * (1 + orbit.fluff * (orbit.fluff > .05 ? near : 1));
+    point.halfWidth *= point.scale;
+    point.depth = depth;
+    point.dx = 0;
+    point.dy = 0;
+  }
+  let previous: number | undefined;
+  for (let index = 0; index <= segments; index++) {
+    const point = spine[index]!;
+    const change = tangent(index) - restTangents[index]!;
+    const aligned = point.angle + Math.atan2(Math.sin(change), Math.cos(change));
+    if (previous === undefined) point.angle = aligned;
+    else {
+      const difference = aligned - previous;
+      point.angle = previous + Math.atan2(Math.sin(difference), Math.cos(difference));
+    }
+    previous = point.angle;
+  }
+}
+
+/** 九尾や会話の画面より前に描く部分が、付け根から何番目の節で始まるか。無ければ undefined。 */
+export function orbitFrontStart(tail: TailMotion): number | undefined {
+  const threshold = orbitFrontDepth * tail.length;
+  const first = Math.ceil(orbitRootBehind * segments);
+  for (let index = first; index <= segments; index++) {
+    if (tail.spine[index]!.depth > threshold) return index;
+  }
+}
+
 function point(): StagePoint {
   return { x: 0, y: 0 };
 }
 
 export function tailSample() {
-  return { ...point(), halfWidth: 0, nx: 0, ny: 0, dx: 0, dy: 0 };
+  return { ...point(), halfWidth: 0, nx: 0, ny: 0, dx: 0, dy: 0, scale: 1 };
 }
 
 export function sampleTail(tail: TailMotion, progress: number, sample: ReturnType<typeof tailSample>) {
@@ -260,6 +438,7 @@ export function sampleTail(tail: TailMotion, progress: number, sample: ReturnTyp
   sample.ny = Math.sin(angle);
   sample.dx = velocity.dx;
   sample.dy = velocity.dy;
+  sample.scale = from.scale + (to.scale - from.scale) * fraction;
 }
 
 interface TailEdgeProjection {
@@ -343,9 +522,10 @@ export function createTailOutline() {
 
   function edge(out: StagePoint, u: number, side: number, outward: number, forward: number) {
     sampleTail(tail, u, sample);
-    const width = side * (sample.halfWidth + outward);
-    out.x = sample.x + sample.nx * width + sample.ny * forward;
-    out.y = sample.y + sample.ny * width - sample.nx * forward;
+    // 毛の出っ張りも、その場所の写り方に合わせて大きくする。
+    const width = side * (sample.halfWidth + outward * sample.scale);
+    out.x = sample.x + sample.nx * width + sample.ny * forward * sample.scale;
+    out.y = sample.y + sample.ny * width - sample.nx * forward * sample.scale;
   }
 
   function traceSide(
@@ -412,7 +592,11 @@ export function createTailOutline() {
     edge(side < 0 ? tipLeft : tipRight, (tip.end + 1) / 2, side, tail.width * tip.height * .5, 0);
   }
 
-  return (motion: TailMotion, time: number, fit?: TailProjection) => {
+  /**
+   * anchors を渡すと、外形が通る点（根元の左 → 毛の山と谷 → 毛先 → 根元の右）を描く順に入れる。
+   * 点の数はどの尻尾でも同じで、毛先が真ん中に来る。
+   */
+  return (motion: TailMotion, time: number, fit?: TailProjection, anchors?: StagePoint[]) => {
     tail = motion;
     projection = fit;
     const { seed, left: leftFur, right: rightFur } = styles[tail.index]!;
@@ -426,7 +610,7 @@ export function createTailOutline() {
     traceSide(right, rightFur, startRight, 1, height, settled, tick);
 
     sampleTail(tail, 1, sample);
-    const tipLength = tail.width * .17 * (1 + 2.8 * height);
+    const tipLength = tail.width * .17 * (1 + 2.8 * height) * sample.scale;
     const curl = .55 * (1 - settled) - (tailRandom(seed * 3.3 + 5) - .5) * 1.1 * settled * tail.direction;
     const tipX = sample.x + sample.ny * tipLength - sample.nx * tail.direction * tipLength * curl - sample.dx * 3.5;
     const tipY = sample.y - sample.nx * tipLength - sample.ny * tail.direction * tipLength * curl - sample.dy * 3.5;
@@ -448,6 +632,23 @@ export function createTailOutline() {
       path.bezierCurveTo(xAt(c2.x), yAt(c2.y), xAt(c1.x), yAt(c1.y), xAt(previous.x), yAt(previous.y));
     }
     path.closePath();
+    if (anchors) {
+      const mark = ({ x, y }: StagePoint) => { anchors.push({ x: xAt(x), y: yAt(y) }); };
+      anchors.length = 0;
+      mark(startLeft);
+      for (const { first, second, base } of left) {
+        mark(first);
+        mark(second);
+        mark(base);
+      }
+      mark({ x: tipX, y: tipY });
+      mark(last);
+      for (let j = tufts - 1; j >= 0; j--) {
+        mark(right[j]!.second);
+        mark(right[j]!.first);
+        mark(right[j - 1]?.base ?? startRight);
+      }
+    }
     return path;
   };
 }

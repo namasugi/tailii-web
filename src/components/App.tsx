@@ -25,6 +25,8 @@ import { recoveryLabels } from "./sessionRecovery";
 import { isSheetBackgroundVisible, Sheet } from "./Sheet";
 import { SheetContext, type SheetReveal } from "./sheetContext";
 import { withViewTransition } from "./viewTransition";
+import { elementOrigin } from "../motion/origin";
+import { Ticker } from "../motion/Ticker";
 
 const AccountUsageSheet = lazy(() => import("./AccountUsageSheet"), { export: "AccountUsageSheet" });
 const ConnectionSheet = lazy(() => import("./ConnectionSheet"), { export: "ConnectionSheet" });
@@ -476,7 +478,9 @@ export function App(props: { store: AppStore }) {
                 : t(`使用量を開く、最大${usagePeak()}%`, `Open usage, peak ${usagePeak()}%`)}
               onClick={(event) => open("usage", event.currentTarget)}>
               <span class="header-usage-gauge" aria-hidden="true" style={{ "--header-meter": `${usagePeak() ?? 0}%` }}><i /></span>
-              <span>{usagePeak() === undefined ? t("使用量", "Usage") : `${usagePeak()}%`}</span>
+              <Show when={usagePeak() !== undefined} fallback={<span>{t("使用量", "Usage")}</span>}>
+                <Ticker value={`${usagePeak()}%`} />
+              </Show>
             </button>
             <button type="button" class="header-notices" data-opens="notices"
               aria-label={store.unreadBell() ? t("通知、未読あり", "Notices, unread") : t("通知", "Notices")}
@@ -581,10 +585,12 @@ export function App(props: { store: AppStore }) {
         <Loading fallback={null}>
         <Show when={plane()} keyed>{(current) => (
           <Sheet title={paneLabel(current.name)} class="app-plane-sheet" onClose={closePlane} swipeToDismiss
+            origin={() => elementOrigin(current.opener)}
             headerClass="app-header" returnFocus={current.opener} header={(dismiss) => <>
               <TailiiHeading waiting={brandWaiting()} />
-              <h2 class="header-pane-title">{paneLabel(current.name)}</h2>
-              <button class="header-return" type="button" autofocus onClick={() => dismiss()} aria-label={t("会話一覧に戻る", "Back to sessions")}>
+              <h2 class="header-pane-title" data-morph-fade="">{paneLabel(current.name)}</h2>
+              <button class="header-return" type="button" autofocus onClick={() => dismiss()} aria-label={t("会話一覧に戻る", "Back to sessions")}
+                data-morph-fade="">
                 <span class="header-icon header-icon-back" aria-hidden="true" />{t("会話", "Sessions")}
               </button>
             </>}>

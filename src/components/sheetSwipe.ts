@@ -1,3 +1,4 @@
+import { springCurve } from "../motion/spring";
 import { bindSheetEdgeSwipe, sheetEdgeSwipeWidth } from "./sheetEdgeSwipe";
 
 const directionSlop = 10;
@@ -73,7 +74,7 @@ export function bindSheetSwipe(
     }
     dialog.dataset.swipe = "return";
     dialog.style.setProperty(dialog.dataset.swipeDirection === "down" ? "--sheet-swipe-y" : "--sheet-swipe-x", "0px");
-    returnTimer = window.setTimeout(resetMotion, 220);
+    returnTimer = window.setTimeout(resetMotion, springCurve("glide").duration + 30);
   }
 
   function pointerDown(event: PointerEvent): void {

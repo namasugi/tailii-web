@@ -1,9 +1,11 @@
 import { For, Show } from "@solidjs/web";
-import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, onSettled } from "solid-js";
 import { VList, type VListHandle } from "virtua/solid";
 import { filterFolderName, filterTabLimit, hasActiveFilters, type SavedFilterTab } from "../domain/filterTabs";
 import { cycleTriFilter, filterSessions, type SessionFilterState, type SessionListItem, type TriFilterState } from "../domain/sessionFilters";
 import { formatLocaleTime, t } from "../i18n/locale";
+import { planListMotion, playListMotion } from "../motion/listFlip";
+import { Ticker } from "../motion/Ticker";
 import { ApiIcon } from "./ApiIcon";
 import { sessionRecoveryText } from "./sessionRecovery";
 import { Sheet } from "./Sheet";
@@ -47,6 +49,7 @@ const filterGroups = [
 type FilterKey = typeof stateKeys[number] | typeof providerKeys[number];
 
 const RECENT_FOLDER_INITIAL_LIMIT = 5;
+const sessionRowHeight = 56;
 
 function filterGroupLabel(id: "state" | "provider"): string {
   return id === "state" ? t("会話の状態", "Session Status") : t("会話の種類", "Session Type");
@@ -118,6 +121,8 @@ export function SessionListSection(props: SessionListSectionProps) {
   let filterToggle!: HTMLButtonElement;
   let filterTray!: HTMLDivElement;
   let filterRibbon!: HTMLDivElement;
+  let filterTablist!: HTMLDivElement;
+  let tabIndicator!: HTMLSpanElement;
   let queryInput!: HTMLInputElement;
   let searchEye!: HTMLSpanElement;
   let manageSummary: HTMLElement | undefined;
@@ -237,6 +242,74 @@ export function SessionListSection(props: SessionListSectionProps) {
     },
   );
 
+  // 並びが変わったら、行を前の位置から今の位置へ動かす。消して出し直さない。
+  let previousRowKeys: string[] = [];
+  createEffect(
+    () => listRows().map(row => row === "body" ? "" : row.key),
+    (keys) => {
+      const before = previousRowKeys;
+      previousRowKeys = keys;
+      // 本文検索の見出しが挟まる間は行の高さがそろわないので動かさない。
+      if (keys.includes("") || before.includes("")) return;
+      const frame = section?.querySelector(".session-results-list");
+      const plan = planListMotion(before, keys, sessionRowHeight, frame?.clientHeight || 480);
+      // 共通の行が 1 つも無いときは別の一覧なので、切り替えるだけにする。
+      if (![...plan.values()].some(motion => motion.kind === "move")
+        && !before.some(key => keys.includes(key))) return;
+      const rows: (readonly [string, HTMLElement])[] = [];
+      for (const row of section.querySelectorAll<HTMLElement>(".session-row[data-session-key]")) {
+        const wrap = row.closest<HTMLElement>(".session-row-wrap");
+        if (wrap && row.dataset.sessionKey) rows.push([row.dataset.sessionKey, wrap]);
+      }
+      playListMotion(rows, plan);
+    },
+  );
+
+  // 選んだタブの印は 1 つだけ持ち、タブからタブへ滑らせる。
+  // どのタブも選んでいないとき（保存していない条件）は幅 0 に縮め、選び直したらそのタブの左端から伸ばす。
+  let indicatorAt: { x: number; width: number } | undefined;
+  const placeTabIndicator = (animate: boolean) => {
+    if (!tabIndicator || !filterTablist) return;
+    const index = selectedTabIndex();
+    const tab = index < 0 ? undefined : filterTablist.querySelector<HTMLElement>("#session-filter-tab-" + index);
+    const target = tab
+      ? { x: tab.offsetLeft + 4, width: Math.max(0, tab.offsetWidth - 12) }
+      : { x: indicatorAt?.x ?? 0, width: 0 };
+    // 行き先が同じなら触らない。動いている途中の印を、幅の測り直しで止めないため。
+    if (indicatorAt && indicatorAt.x === target.x && indicatorAt.width === target.width) return;
+    const set = (x: number, width: number) => {
+      tabIndicator.style.setProperty("--tab-x", `${x}px`);
+      tabIndicator.style.setProperty("--tab-width", `${width}px`);
+    };
+    const jump = (x: number, width: number) => {
+      tabIndicator.style.transition = "none";
+      set(x, width);
+      // 位置を確定させてから、次の変化で動くように戻す。
+      void tabIndicator.offsetWidth;
+      tabIndicator.style.transition = "";
+    };
+    if (!animate || !indicatorAt) {
+      jump(target.x, target.width);
+    } else if (indicatorAt.width === 0 && target.width > 0) {
+      jump(target.x, 0);
+      set(target.x, target.width);
+    } else {
+      set(target.x, target.width);
+    }
+    indicatorAt = target;
+  };
+  createEffect(
+    () => [selectedTabIndex(), props.filterTabs.map(tab => tab.label).join("\n")] as const,
+    () => placeTabIndicator(true),
+  );
+  onSettled(() => {
+    placeTabIndicator(false);
+    // 書体の読み込みや文字サイズの変更でタブの幅が変わったら、動かさずに合わせ直す。
+    const observer = new ResizeObserver(() => placeTabIndicator(false));
+    observer.observe(filterTablist);
+    return () => observer.disconnect();
+  });
+
   const resetScroll = () => list?.scrollToIndex(0);
   const queryChanged = (value: string) => {
     resetScroll();
@@ -351,7 +424,7 @@ export function SessionListSection(props: SessionListSectionProps) {
         button.focus();
         button.click();
       }}>
-      <span>{tab.label}</span><small class="mono" aria-hidden="true">{tab.count}</small>
+      <span>{tab.label}</span><small class="mono" aria-hidden="true"><Ticker value={tab.count} /></small>
     </button>
   );
   const FilterButton = (filter: { filterKey: FilterKey }) => {
@@ -492,7 +565,8 @@ export function SessionListSection(props: SessionListSectionProps) {
         onAnimationEnd={() => delete saveFlight.dataset.active} />
       <h2 id="sessions-heading" class="visually-hidden">{t("会話", "Sessions")}</h2>
       <div class="filter-tab-ribbon" ref={filterRibbon}>
-        <div class="filter-tablist" role="tablist" aria-label={t("会話の表示条件", "Session filters")}>
+        <div class="filter-tablist" role="tablist" aria-label={t("会話の表示条件", "Session filters")} ref={filterTablist}>
+          <span class="filter-tab-indicator" ref={tabIndicator} aria-hidden="true" />
           <FilterTabButton index={0} id={null} label={t("すべて", "All")} count={props.items.length} />
           <For each={props.filterTabs}>{(tab, index) => (
             <FilterTabButton index={index() + 1} id={tab.id} label={tab.label} count={tabCounts()[index()] ?? 0} />
@@ -659,7 +733,7 @@ export function SessionListSection(props: SessionListSectionProps) {
         </div>
         <Show when={listRows().length} fallback={<p class="empty-state">{query().trim() ? t("タイトルに一致する会話はありません", "No sessions match this title") : t("表示する会話はありません", "No sessions to display")}</p>}>
           <div class="session-results-fill" data-variable-rows={listRows().includes("body") ? "true" : undefined}>
-            <VList class="session-results-list" data={listRows()} itemSize={56} ref={list}
+            <VList class="session-results-list" data={listRows()} itemSize={sessionRowHeight} ref={list}
               onScroll={() => { if (swipedKey()) setSwipedKey(undefined); }}
               style={{ height: "var(--session-list-render-height, 100%)" }}>
               {(row) => row === "body" ? (
@@ -1117,6 +1191,7 @@ function SessionRow(props: {
       </Show>
       <div
         class="session-row"
+        data-session-key={props.item.key}
         data-state={sessionSpine(props.item)}
         style={currentOffset() !== 0 ? { transform: `translate3d(${currentOffset()}px, 0, 0)` } : undefined}
         onPointerDown={onPointerDown}

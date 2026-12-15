@@ -29,10 +29,26 @@
   border-bottom: 1px solid var(--line);
 }
 .filter-tablist {
+  position: relative;
   display: flex;
   width: max-content;
   padding-inline: 10px;
   gap: 2px;
+}
+/* 選んだタブの印。タブごとに持たず、1 つをタブからタブへ滑らせる。 */
+.filter-tab-indicator {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: var(--tab-width, 0px);
+  height: 5px;
+  background: var(--err);
+  clip-path: polygon(4px 0, 100% 0, calc(100% - 4px) 100%, 0 100%);
+  transform: translate3d(var(--tab-x, 0px), 0, 0);
+  transition:
+    transform var(--spring-snap-ms, 220ms) var(--spring-snap, cubic-bezier(.2, .75, .2, 1)),
+    width var(--spring-snap-ms, 220ms) var(--spring-snap, cubic-bezier(.2, .75, .2, 1));
+  pointer-events: none;
 }
 .filter-tab {
   position: relative;
@@ -47,17 +63,6 @@
   font-weight: 800;
   transition: color 130ms ease;
 }
-.filter-tab::after {
-  content: "";
-  position: absolute;
-  inset: auto 8px 0 4px;
-  height: 5px;
-  background: var(--err);
-  clip-path: polygon(4px 0, 100% 0, calc(100% - 4px) 100%, 0 100%);
-  transform: scaleX(0);
-  transform-origin: left;
-  transition: transform 160ms cubic-bezier(.2, .75, .2, 1);
-}
 .filter-tab span, .filter-tab-saved li > span {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -69,7 +74,6 @@
   font: 700 10px/1 var(--mono-font);
 }
 .filter-tab:hover, .filter-tab[aria-selected="true"] { color: var(--bone); }
-.filter-tab[aria-selected="true"]::after { transform: scaleX(1); }
 .filter-tab[aria-selected="true"] small { color: var(--err); }
 
 .session-search {
@@ -544,7 +548,7 @@
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
-  transition: transform 180ms cubic-bezier(.22, .8, .36, 1);
+  transition: transform var(--spring-snap-ms, 180ms) var(--spring-snap, cubic-bezier(.22, .8, .36, 1));
   will-change: transform;
 }
 .session-row-wrap[data-dragging="true"] .session-row {
@@ -705,7 +709,7 @@
 .filter-delete-confirm { color: var(--err); }
 
 @media (prefers-reduced-motion: reduce) {
-  .filter-tab, .filter-tab::after, .session-search::after, .filter-toggle::before,
+  .filter-tab, .filter-tab-indicator, .session-search::after, .filter-toggle::before,
   .filter-toggle .search-sliders, .filter-save::before, .filter-tile::before,
   .filter-state .session-search-icon,
   .search-eye::after, .session-row-wrap .session-row,
@@ -777,6 +781,7 @@
 }
 
 @media (forced-colors: active) {
+  .filter-tab-indicator { forced-color-adjust: none; background: Highlight; }
   .session-search-icon, .row-pin-mark { forced-color-adjust: none; color: ButtonText; }
   .row-pin[aria-pressed="true"] .row-pin-mark { color: Highlight; }
   .search-glass, .session-search-field:focus-within .search-glass { --search-pupil-color: Highlight; color: CanvasText; }

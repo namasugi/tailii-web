@@ -2,8 +2,9 @@ import type { KyubiTailSlot } from "../domain/sessionFilters";
 import type { SideTail } from "./sideWalk";
 import { designHeaderHeight, stageHeight, stageWidth, type characterLayout, type StagePoint, type StageViewport, type TailPosition } from "./stageLayout";
 import {
-  createTailMotion, createTailOutline, projectTailCoordinate, sampleTail, stepTail,
-  tailCoordinateScale, tailRandom, tailSample, tailTopProjection, tailViewportProjection, type TailMotion,
+  braceOrbit, createTailMotion, createTailOutline, orbitFrontStart, orbitPose, orbitTail, projectTailCoordinate, sampleTail, stepTail,
+  tailCoordinateScale, tailRandom, tailSample, tailSwing, tailTopProjection, tailViewportProjection,
+  type TailLeap, type TailMotion, type TailOrbit,
 } from "./tailGeometry";
 
 const ink = "#0A0908";
@@ -35,6 +36,7 @@ interface CanvasProjection {
   sx: number;
   sy: number;
   x: number;
+  y?: number;
 }
 
 function measureLettering(context: CanvasRenderingContext2D, number: number, title: string, widths: Map<string, number>): Lettering {
@@ -75,7 +77,7 @@ function firstGlyph(glyphs: Glyph[], position: number) {
 
 function paintLettering(
   ctx: CanvasRenderingContext2D, motion: TailMotion, lettering: Lettering, sample: ReturnType<typeof tailSample>,
-  { sx, sy, x }: CanvasProjection, fit: ReturnType<typeof tailViewportProjection>, time: number,
+  { sx, sy, x, y = 0 }: CanvasProjection, fit: ReturnType<typeof tailViewportProjection>, time: number,
 ) {
   const { period, glyphs } = lettering;
   const { index, cell, length, still, state } = motion;
@@ -109,7 +111,7 @@ function paintLettering(
       const glyphSx = sx * tailCoordinateScale(glyphX, fit.x);
       const glyphSy = sy * tailCoordinateScale(glyphY, fit.y);
       ctx.setTransform(glyphSx * scale * cos, glyphSy * scale * sin, -glyphSx * scale * sin, glyphSy * scale * cos,
-        x + sx * projectTailCoordinate(glyphX, fit.x), sy * projectTailCoordinate(glyphY, fit.y));
+        x + sx * projectTailCoordinate(glyphX, fit.x), y + sy * projectTailCoordinate(glyphY, fit.y));
       ctx.fillText(glyph.text, 0, 0);
     }
   }
@@ -161,6 +163,32 @@ interface Tail {
   path?: Path2D;
 }
 
+/**
+ * 会話を開く・閉じるときに芝居をする尻尾。
+ * brace: 振り回す前のため。swing: 付け根を軸に一周する（progress は 0〜1）。land: 戻ってきた着地。
+ */
+export type TailLeapCue =
+  | { key: string; kind: "brace"; seconds: number }
+  | { key: string; kind: "land"; seconds: number }
+  | { key: string; kind: "swing"; progress: number; wind: number };
+
+/** 一周ぶんの尻尾の外形。会話の画面を、尻尾が通った範囲で切り抜くのに使う。 */
+export interface TailSwingPlan {
+  /** コマごとの外形。点は canvas の左上からの CSS px で、付け根の左 → 毛先 → 付け根の右の順。 */
+  outlines: StagePoint[][];
+  /** コマごとに、尻尾が九尾や会話の画面より前へ出ているか。 */
+  front: boolean[];
+  /** 振り回す向き。1 で時計回り、-1 で反時計回り。 */
+  swing: 1 | -1;
+}
+
+// 振り回している尻尾は、舞台の端で詰めない。
+const noFit: ReturnType<typeof tailViewportProjection> = { x: [undefined, undefined], y: [undefined, undefined] };
+
+function cloneMotion(motion: TailMotion): TailMotion {
+  return { ...motion, sideRoot: { ...motion.sideRoot }, spine: motion.spine.map(point => ({ ...point })) };
+}
+
 const focusPositions = [.69, .75, .81, .87, .93, .97, .63, .56];
 const focusOffsets = [0, -.42, .42, -.69, .69];
 
@@ -182,6 +210,19 @@ export function createTailRenderer(context: CanvasRenderingContext2D) {
   let fontRefresh = false;
   let tileGeneration = 0;
   let focus: { key: string; point: StagePoint } | undefined;
+  let drawn: {
+    projection: CanvasProjection; top: ReturnType<typeof tailTopProjection>; viewport: StageViewport | undefined; time: number;
+  } | undefined;
+  const anchors: StagePoint[] = [];
+  // 振り回している尻尾。手前の部分を別の描き先へ描くのに使う。
+  let orbiting: Tail | undefined;
+  // 尻尾ごとの、形を作り直すための材料。
+  const materials = new Map<string, { position: TailPosition; root: StagePoint; sideTail: SideTail | undefined }>();
+
+  function tailColor(tail: Tail) {
+    const { recovery } = tail.slot.item;
+    return (recovery === "stale" ? staleColors : recovery ? recoveringColors : colors)[tail.motion.state];
+  }
 
   function hitPath(x: number, y: number) {
     // Use the same path and paint order for pointer hits, including when tails overlap.
@@ -210,25 +251,25 @@ export function createTailRenderer(context: CanvasRenderingContext2D) {
   }
 
   function drawTail(
-    tail: Tail, path: Path2D, attention: string | undefined, time: number, projection: CanvasProjection,
-    fit: ReturnType<typeof tailViewportProjection>,
+    target: CanvasRenderingContext2D, tail: Tail, path: Path2D, attention: string | undefined, time: number,
+    projection: CanvasProjection, fit: ReturnType<typeof tailViewportProjection>,
   ) {
     const { sx, sy } = projection;
     const { motion } = tail;
     const { still, state } = motion;
     const alert = state === "err";
     const { recovery } = tail.slot.item;
-    const color = (recovery === "stale" ? staleColors : recovery ? recoveringColors : colors)[state];
+    const color = tailColor(tail);
     const highlight = tail.slot.item.key === attention;
     const flash = alert && !recovery && !still && time - motion.errorAt < .09;
-    context.lineJoin = alert ? "miter" : "round";
-    context.miterLimit = 8;
-    context.lineWidth = highlight || (alert && !flash) ? 3 : 2.5;
-    context.strokeStyle = highlight ? bone : alert && !flash ? color : ink;
+    target.lineJoin = alert ? "miter" : "round";
+    target.miterLimit = 8;
+    target.lineWidth = highlight || (alert && !flash) ? 3 : 2.5;
+    target.strokeStyle = highlight ? bone : alert && !flash ? color : ink;
     if (flash) {
-      context.fillStyle = bone;
-      context.fill(path);
-      context.stroke(path);
+      target.fillStyle = bone;
+      target.fill(path);
+      target.stroke(path);
       return;
     }
     const log = tail.log;
@@ -236,7 +277,7 @@ export function createTailRenderer(context: CanvasRenderingContext2D) {
     if (log?.color !== color || log.generation !== tileGeneration
       || (log.text !== tail.logText && (still || time - log.updatedAt >= .5))) {
       tail.log = {
-        pattern: makePattern(context, color, alert, tail.logText, density),
+        pattern: makePattern(target, color, alert, tail.logText, density),
         color, text: tail.logText, generation: tileGeneration, updatedAt: time,
       };
     }
@@ -244,29 +285,32 @@ export function createTailRenderer(context: CanvasRenderingContext2D) {
     patternPosition.e = -Math.round(((motion.index * 7.3 + 1) * 53 % tileWidth) * sx) / sx;
     patternPosition.f = -Math.round((motion.logY % tileHeight + designHeaderHeight) * sy) / sy;
     pattern?.setTransform(patternPosition);
-    context.fillStyle = alert ? pattern ?? ink : color;
-    context.fill(path);
-    context.save();
-    context.clip(path);
-    context.fillStyle = alert ? color : ink;
-    if (!alert) context.globalCompositeOperation = "destination-out";
-    paintLettering(context, motion, tail.lettering!, sample, projection, fit, time);
-    context.restore();
+    target.fillStyle = alert ? pattern ?? ink : color;
+    target.fill(path);
+    target.save();
+    target.clip(path);
+    target.fillStyle = alert ? color : ink;
+    if (!alert) target.globalCompositeOperation = "destination-out";
+    paintLettering(target, motion, tail.lettering!, sample, projection, fit, time);
+    target.restore();
     if (!alert) {
-      context.globalCompositeOperation = "destination-over";
-      context.fillStyle = pattern ?? ink;
-      context.fill(path);
-      context.globalCompositeOperation = "source-over";
+      target.globalCompositeOperation = "destination-over";
+      target.fillStyle = pattern ?? ink;
+      target.fill(path);
+      target.globalCompositeOperation = "source-over";
     }
-    context.stroke(path);
+    target.stroke(path);
   }
 
   const draw = (
     slots: readonly KyubiTailSlot[], positions: readonly TailPosition[], { root }: ReturnType<typeof characterLayout>,
     attention: string | undefined, elapsed: number, reducedMotion: boolean, pinFlick?: { key: string; seconds: number },
     revealSeconds?: number, sideTails?: readonly SideTail[], viewport?: StageViewport, focusKey?: string,
+    leapCue?: TailLeapCue,
   ) => {
     const { canvas } = context;
+    drawn = undefined;
+    orbiting = undefined;
     if (!canvas.clientWidth || !canvas.clientHeight) return false;
     const nextDensity = Math.min(globalThis.devicePixelRatio || 1, 2);
     const width = Math.round(canvas.clientWidth * nextDensity);
@@ -295,9 +339,16 @@ export function createTailRenderer(context: CanvasRenderingContext2D) {
     if (slots !== previousSlots) {
       previousSlots = slots;
       const active = new Set(slots.map(({ item }) => item.key));
-      for (const key of tails.keys()) if (!active.has(key)) tails.delete(key);
+      for (const key of tails.keys()) {
+        if (active.has(key)) continue;
+        tails.delete(key);
+        materials.delete(key);
+      }
     }
     layers.length = 0;
+    // 芝居をする尻尾の位置。ためのあいだ、ほかの尻尾はそこから外へよける。
+    const leapIndex = leapCue && !reducedMotion ? slots.findIndex(({ item }) => item.key === leapCue.key) : -1;
+    const leapAngle = leapIndex < 0 ? 0 : positions[leapIndex]!.angle;
     for (let index = 0; index < slots.length; index++) {
       const slot = slots[index]!;
       const position = positions[index]!;
@@ -313,22 +364,127 @@ export function createTailRenderer(context: CanvasRenderingContext2D) {
         tail.lettering = measureLettering(context, slot.number, slot.item.title, widths);
       }
       const pinSeconds = pinFlick?.key === slot.item.key ? pinFlick.seconds : undefined;
-      stepTail(tail.motion, fanIndex, slot.state, position, root, time, dt, reducedMotion, pinSeconds, revealSeconds, sideTails?.[index]);
+      let leap: TailLeap | undefined;
+      let orbit: TailOrbit | undefined;
+      if (leapCue && leapIndex >= 0) {
+        if (index === leapIndex) {
+          if (leapCue.kind === "land") leap = { kind: "land", seconds: leapCue.seconds, swing: tailSwing(position.angle) };
+          else orbit = leapCue.kind === "brace" ? braceOrbit(leapCue.seconds) : orbitPose(leapCue.progress, leapCue.wind);
+        } else if (leapCue.kind === "brace") {
+          const side = position.angle - leapAngle;
+          leap = {
+            kind: "nudge", seconds: leapCue.seconds,
+            away: side > 0 ? 1 : side < 0 ? -1 : index > leapIndex ? 1 : -1,
+            distance: Math.abs(index - leapIndex),
+          };
+        }
+      }
+      stepTail(
+        tail.motion, fanIndex, slot.state, position, root, time, dt, reducedMotion, pinSeconds, revealSeconds, sideTails?.[index], leap,
+      );
+      materials.set(slot.item.key, { position, root, sideTail: sideTails?.[index] });
+      if (orbit) {
+        orbitTail(tail.motion, root, tailSwing(position.angle), orbit);
+        orbiting = tail;
+      }
       layers.push(tail);
     }
     fontRefresh = false;
     layers.sort(compareLayer);
     for (const tail of layers) {
-      const fit = tailViewportProjection(tail.motion, top, standingViewport);
+      const fit = orbiting === tail ? noFit : tailViewportProjection(tail.motion, top, standingViewport);
       tail.path = outline(tail.motion, time, fit);
-      drawTail(tail, tail.path, attention, time, projection, fit);
+      drawTail(context, tail, tail.path, attention, time, projection, fit);
     }
     focus = focusKey === undefined ? undefined : placeFocus(focusKey, projection, top, standingViewport);
+    drawn = { projection, top, viewport: standingViewport, time };
     return true;
   };
 
+  /**
+   * 振り回している尻尾のうち、九尾や会話の画面より前へ出ている部分を、別の描き先に描く。
+   * 舞台は付け根まで含めて同じ尻尾を九尾の後ろに描いているので、ここでは手前の部分だけを重ねる。
+   * 描くものがあれば true を返す。
+   */
+  function drawFront(target: CanvasRenderingContext2D, projection: Required<CanvasProjection>): boolean {
+    const tail = orbiting;
+    if (!tail?.path || !drawn) return false;
+    const start = orbitFrontStart(tail.motion);
+    if (start === undefined) return false;
+    const { spine, length } = tail.motion;
+    // 手前の部分の範囲。毛のぶんだけ広く取り、毛先の先まで含める。
+    const region = new Path2D();
+    const reach = (index: number) => spine[index]!.halfWidth * 1.3 + 8 * spine[index]!.scale;
+    for (let index = start; index < spine.length; index++) {
+      const point = spine[index]!;
+      const x = point.x - Math.cos(point.angle) * reach(index);
+      const y = point.y - Math.sin(point.angle) * reach(index);
+      if (index === start) region.moveTo(x, y);
+      else region.lineTo(x, y);
+    }
+    const tip = spine.at(-1)!;
+    const beyond = tail.motion.width * .5 * tip.scale;
+    const cap = reach(spine.length - 1);
+    region.lineTo(tip.x - Math.cos(tip.angle) * cap + Math.sin(tip.angle) * beyond, tip.y - Math.sin(tip.angle) * cap - Math.cos(tip.angle) * beyond);
+    region.lineTo(tip.x + Math.cos(tip.angle) * cap + Math.sin(tip.angle) * beyond, tip.y + Math.sin(tip.angle) * cap - Math.cos(tip.angle) * beyond);
+    for (let index = spine.length - 1; index >= start; index--) {
+      const point = spine[index]!;
+      region.lineTo(point.x + Math.cos(point.angle) * reach(index), point.y + Math.sin(point.angle) * reach(index));
+    }
+    region.closePath();
+    const { sx, sy, x, y } = projection;
+    // 手前に浮いているぶんだけ、下の画面へ影を落とす。
+    const lift = Math.max(0, Math.min(1, Math.max(...spine.map(point => point.depth)) / (length * .5)));
+    const shadow = 7 + 22 * lift;
+    target.setTransform(sx, 0, 0, sy, x + shadow * .7 * sx, y + shadow * sy);
+    target.save();
+    target.clip(region);
+    target.globalAlpha = .16 + .26 * lift;
+    target.fillStyle = ink;
+    target.fill(tail.path);
+    target.restore();
+    target.setTransform(sx, 0, 0, sy, x, y);
+    target.save();
+    target.clip(region);
+    drawTail(target, tail, tail.path, undefined, drawn.time, projection, noFit);
+    target.restore();
+    return true;
+  }
+
+  /**
+   * いまの尻尾を一周させたときの、コマごとの外形。会話の画面の切り抜きを先に決めておくために使う。
+   */
+  function planSwing(key: string, count: number, wind: number): TailSwingPlan | undefined {
+    const { canvas } = context;
+    const tail = tails.get(key);
+    const material = materials.get(key);
+    if (!tail || !material || !drawn || !canvas.width || !canvas.height) return;
+    const { position, root, sideTail } = material;
+    const { projection: { sx, sy, x: offset }, time } = drawn;
+    const toCssX = canvas.clientWidth / canvas.width;
+    const toCssY = canvas.clientHeight / canvas.height;
+    const swing = tailSwing(position.angle);
+    const outlines: StagePoint[][] = [];
+    const front: boolean[] = [];
+    for (let frame = 0; frame <= count; frame++) {
+      const scratch = cloneMotion(tail.motion);
+      // 前のコマからの遅れを引き継がない。
+      scratch.length = 0;
+      stepTail(scratch, position.fanIndex, tail.slot.state, position, root, time, 0, false, undefined, undefined, sideTail);
+      orbitTail(scratch, root, swing, orbitPose(frame / count, wind));
+      outline(scratch, time, noFit, anchors);
+      outlines.push(anchors.map(point => ({ x: (offset + sx * point.x) * toCssX, y: sy * point.y * toCssY })));
+      front.push(orbitFrontStart(scratch) !== undefined);
+    }
+    return { outlines, front, swing };
+  }
+
   return {
     draw,
+    drawFront,
+    planSwing,
+    /** その尻尾をいま描いているか。 */
+    has: (key: string) => !!drawn && tails.has(key),
     focusPoint: () => focus,
     invalidateFonts() {
       tileGeneration++;

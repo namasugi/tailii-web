@@ -4,11 +4,15 @@ import { createTailRenderer } from "../src/kyubi/drawTails";
 import { sideTailLayout, type WalkPose } from "../src/kyubi/sideWalk";
 import { walkSprite } from "../src/kyubi/walkSprite";
 import { characterLayout, stageHeight, stageWidth, standingTailPositions, tailPositions, type Stance } from "../src/kyubi/stageLayout";
-import { createTailMotion, pinFlickDurationSeconds, revealSwayDurationSeconds, stepTail } from "../src/kyubi/tailGeometry";
+import {
+  braceOrbit, createTailMotion, leapAmount, leapDurationSeconds, orbitFrontStart, orbitPose, orbitTail, orbitWind,
+  pinFlickDurationSeconds, revealSwayDurationSeconds, stepTail, tailSwing, type TailLeap, type TailOrbit,
+} from "../src/kyubi/tailGeometry";
 
 class RecordedPath {
   coordinates: number[][] = [];
   moveTo(...coordinates: number[]) { this.coordinates.push(coordinates); }
+  lineTo(...coordinates: number[]) { this.coordinates.push(coordinates); }
   bezierCurveTo(...coordinates: number[]) { this.coordinates.push(coordinates); }
   quadraticCurveTo(...coordinates: number[]) { this.coordinates.push(coordinates); }
   closePath() {}
@@ -419,5 +423,202 @@ describe("尻尾のキャンバス", () => {
     draw([update], 501, false);
     expect(tiles).toHaveLength(3);
     expect(measureText).toHaveBeenCalledTimes(firstMeasures * 2);
+  });
+
+  it.each(["stand", "lie"] as const)("付け根を軸に、奥へ傾いた輪の上を回る。下を通るあいだは手前で大きく写る (%s)", (stance) => {
+    const right = tailPositions(3, stance)[2]!;
+    const bounds = { left: 0, top: 0, width: stageWidth, height: stageHeight };
+    const { root } = characterLayout(bounds, bounds, stance);
+    // 倒れている側から先に下ろす。右へ倒れた尻尾は時計回り。
+    const swing = tailSwing(right.angle);
+    expect(swing).toBe(1);
+    expect(tailSwing(-right.angle)).toBe(-1);
+    const rest = () => {
+      const motion = createTailMotion(right.fanIndex, "idle");
+      stepTail(motion, right.fanIndex, "idle", right, root, 0, 0, false);
+      return motion;
+    };
+    const orbited = (orbit: TailOrbit) => {
+      const motion = rest();
+      orbitTail(motion, root, swing, orbit);
+      return motion;
+    };
+    const bearing = (motion: ReturnType<typeof rest>, index: number) =>
+      Math.atan2(motion.spine[index]!.x - root.x, root.y - motion.spine[index]!.y);
+    const still = rest();
+
+    // 動かさなければ、元の形とぴったり同じ。尻尾は九尾の後ろにあり、手前へ出る部分は無い。
+    const same = orbited({ turn: 0, stretch: 1, lag: 0, fluff: 0 });
+    same.spine.forEach((point, index) => {
+      expect(point.x).toBeCloseTo(still.spine[index]!.x, 9);
+      expect(point.y).toBeCloseTo(still.spine[index]!.y, 9);
+      expect(point.angle).toBeCloseTo(still.spine[index]!.angle, 9);
+      expect(point.halfWidth).toBeCloseTo(still.spine[index]!.halfWidth, 9);
+      expect(point.scale).toBeCloseTo(1, 9);
+    });
+    expect(orbitFrontStart(same)).toBeUndefined();
+
+    // ため: 付け根は動かさず、振る向きと逆（ここでは反時計回り）へ引く。
+    const braced = orbited(braceOrbit(.25));
+    expect(braceOrbit(.25).turn).toBeCloseTo(-orbitWind, 9);
+    expect(braceOrbit(0)).toEqual({ turn: -0, stretch: 1, lag: -0, fluff: 0 });
+    expect(braced.spine[0]).toMatchObject(root);
+    expect(bearing(braced, 18)).toBeLessThan(bearing(still, 18) - .2);
+    expect(orbitFrontStart(braced)).toBeUndefined();
+
+    // 半周: 尻尾は下を向き、付け根から先へ行くほど大きく写る。付け根に近い所は九尾の後ろのまま。
+    const half = orbited({ turn: Math.PI - bearing(still, 18), stretch: 1.5, lag: 0, fluff: 0 });
+    const tip = half.spine.at(-1)!;
+    expect(half.spine[0]).toMatchObject(root);
+    expect(tip.y).toBeGreaterThan(root.y + right.length);
+    expect(tip.depth).toBeGreaterThan(0);
+    expect(tip.scale).toBeGreaterThan(2);
+    expect(tip.scale).toBeGreaterThan(half.spine[9]!.scale);
+    expect(half.spine[9]!.scale).toBeGreaterThan(half.spine[3]!.scale);
+    expect(half.spine[12]!.halfWidth).toBeGreaterThan(still.spine[12]!.halfWidth * 1.5);
+    const front = orbitFrontStart(half)!;
+    expect(front).toBeGreaterThanOrEqual(3);
+    expect(front).toBeLessThan(8);
+    // 上を通るあいだは伸ばさない。舞台の中に収まる長さのまま、奥で小さく写る。
+    const over = orbited({ turn: -bearing(still, 18), stretch: 1.5, lag: 0, fluff: .3 });
+    const reach = (motion: ReturnType<typeof rest>) => Math.hypot(motion.spine.at(-1)!.x - root.x, motion.spine.at(-1)!.y - root.y);
+    expect(reach(over)).toBeLessThanOrEqual(reach(still) * 1.02);
+    expect(over.spine.at(-1)!.depth).toBeLessThan(0);
+    expect(orbitFrontStart(over)).toBeUndefined();
+    // しなり: 毛先が遅れる。
+    const bent = orbited({ turn: 1, stretch: 1, lag: .8, fluff: 0 });
+    const straight = orbited({ turn: 1, stretch: 1, lag: 0, fluff: 0 });
+    expect(bearing(bent, 18)).toBeLessThan(bearing(straight, 18) - .3);
+    expect(bearing(bent, 4)).toBeCloseTo(bearing(straight, 4), 0);
+  });
+
+  it("一周の姿勢は、ためた姿から始まり、元の形で終わる", () => {
+    const start = orbitPose(0, orbitWind);
+    const hold = braceOrbit(.25);
+    expect(start.turn).toBeCloseTo(hold.turn, 9);
+    expect(start.stretch).toBeCloseTo(hold.stretch, 9);
+    expect(start.lag).toBeCloseTo(hold.lag, 9);
+    expect(start.fluff).toBeCloseTo(hold.fluff, 9);
+    for (const wind of [0, orbitWind]) {
+      const end = orbitPose(1, wind);
+      expect(end.turn).toBeCloseTo(2 * Math.PI, 9);
+      expect(end.stretch).toBeCloseTo(1, 9);
+      expect(end.lag).toBeCloseTo(0, 9);
+      expect(end.fluff).toBeCloseTo(0, 9);
+      for (let step = 1; step <= 40; step++) expect(orbitPose(step / 40, wind).turn).toBeGreaterThan(orbitPose((step - 1) / 40, wind).turn);
+    }
+    // 閉じるときは引かずに始めるので、逆回りの終わりが元の形になる。
+    expect(orbitPose(0, 0)).toEqual({ turn: 0, stretch: 1, lag: 0, fluff: 0 });
+    // いちばん速い真ん中で、いちばんしなる。
+    expect(orbitPose(.5, 0).lag).toBeGreaterThan(orbitPose(.2, 0).lag);
+    expect(orbitPose(.5, 0).stretch).toBeCloseTo(1.5, 9);
+  });
+
+  it.each(["stand", "lie"] as const)("戻ってきたら、勢いのまま行き過ぎて揺れて収まる (%s)", (stance) => {
+    const right = tailPositions(3, stance)[2]!;
+    const bounds = { left: 0, top: 0, width: stageWidth, height: stageHeight };
+    const { root } = characterLayout(bounds, bounds, stance);
+    const swing = tailSwing(right.angle);
+    const pose = (leap?: TailLeap, still = false) => {
+      const motion = createTailMotion(right.fanIndex, "idle");
+      stepTail(motion, right.fanIndex, "idle", right, root, 0, 0, still, undefined, undefined, undefined, leap);
+      return motion.spine;
+    };
+    const bearing = (spine: ReturnType<typeof pose>, index: number) => Math.atan2(spine[index]!.x - root.x, root.y - spine[index]!.y);
+    const rest = pose();
+    // 逆回り（ここでは反時計回り）で戻ってきた勢いのまま行き過ぎ、振り戻して、小さく揺れて収まる。
+    const over = bearing(pose({ kind: "land", seconds: .14, swing }), 18) - bearing(rest, 18);
+    const back = bearing(pose({ kind: "land", seconds: .28, swing }), 18) - bearing(rest, 18);
+    const again = bearing(pose({ kind: "land", seconds: .42, swing }), 18) - bearing(rest, 18);
+    expect(over).toBeLessThan(-.08);
+    expect(back).toBeGreaterThan(.03);
+    expect(again).toBeLessThan(0);
+    expect(Math.abs(back)).toBeLessThan(Math.abs(over));
+    expect(Math.abs(again)).toBeLessThan(Math.abs(back));
+    expect(pose({ kind: "land", seconds: .28, swing })[0]).toMatchObject(root);
+    expect(pose({ kind: "land", seconds: leapDurationSeconds.land, swing })).toEqual(rest);
+    // 動きを減らす設定では形を変えない。
+    expect(pose({ kind: "land", seconds: .14, swing }, true)).toEqual(pose(undefined, true));
+    expect(leapAmount("brace", .25)).toBe(1);
+    expect(leapAmount("land", .22)).toBeLessThan(0);
+  });
+
+  it("開く尻尾の隣は外へよけ、離れた尻尾ほど遅れて小さく動く", () => {
+    const positions = tailPositions(5, "stand");
+    const bounds = { left: 0, top: 0, width: stageWidth, height: stageHeight };
+    const { root } = characterLayout(bounds, bounds, "stand");
+    const tipAngle = (index: number, leap?: TailLeap) => {
+      const position = positions[index]!;
+      const motion = createTailMotion(position.fanIndex, "idle");
+      stepTail(motion, position.fanIndex, "idle", position, root, 0, 0, false, undefined, undefined, undefined, leap);
+      return motion.spine.at(-1)!.angle;
+    };
+    const seconds = .22;
+    const toRight = tipAngle(3, { kind: "nudge", seconds, away: 1, distance: 1 }) - tipAngle(3);
+    const toLeft = tipAngle(1, { kind: "nudge", seconds, away: -1, distance: 1 }) - tipAngle(1);
+    const far = tipAngle(4, { kind: "nudge", seconds, away: 1, distance: 3 }) - tipAngle(4);
+    expect(toRight).toBeGreaterThan(.03);
+    expect(toLeft).toBeLessThan(-.03);
+    expect(far).toBeGreaterThan(0);
+    expect(far).toBeLessThan(toRight * .8);
+    // 遠い尻尾は、近い尻尾が動き出した時刻にはまだ動いていない。
+    expect(tipAngle(4, { kind: "nudge", seconds: .08, away: 1, distance: 3 })).toBe(tipAngle(4));
+    expect(tipAngle(3, { kind: "nudge", seconds: leapDurationSeconds.nudge, away: 1, distance: 1 })).toBe(tipAngle(3));
+  });
+
+  it("振り回す尻尾を、付け根まで舞台に描き、手前へ出た部分だけ別の描き先へ重ねる", () => {
+    const { renderer, bounds, stroke } = setup();
+    const slots = [slot(1, "会話", "idle"), slot(2, "走行", "run")];
+    const key = slots[1]!.item.key;
+    const layout = characterLayout(bounds, bounds, "stand");
+    const draw = (cue?: Parameters<typeof renderer.draw>[11]) => renderer.draw(
+      slots, tailPositions(2), layout, undefined, 0, false, undefined, undefined, undefined, undefined, undefined, cue,
+    );
+    const front = { fill: vi.fn(), stroke: vi.fn(), clip: vi.fn(), save: vi.fn(), restore: vi.fn(), setTransform: vi.fn(),
+      fillText: vi.fn(), createPattern: () => ({ setTransform() {} }), globalAlpha: 1, fillStyle: "", strokeStyle: "", lineWidth: 0,
+      lineJoin: "", miterLimit: 0, font: "", textAlign: "", textBaseline: "", globalCompositeOperation: "" };
+    const target = front as unknown as CanvasRenderingContext2D;
+    const projection = { sx: 2, sy: 2, x: 10, y: 20 };
+
+    expect(renderer.has(key)).toBe(false);
+    draw();
+    expect(renderer.has(key)).toBe(true);
+    expect(renderer.has("missing")).toBe(false);
+    // 芝居をしていないとき・奥にいるあいだは、重ねるものが無い。
+    expect(renderer.drawFront(target, projection)).toBe(false);
+    draw({ key, kind: "brace", seconds: .25 });
+    expect(renderer.drawFront(target, projection)).toBe(false);
+    draw({ key, kind: "swing", progress: .05, wind: orbitWind });
+    expect(renderer.drawFront(target, projection)).toBe(false);
+    expect(front.fill).not.toHaveBeenCalled();
+
+    // 手前へ回ってきたら、舞台には 2 本とも描いたまま、同じ尻尾の手前の部分を重ねる。
+    stroke.mockClear();
+    draw({ key, kind: "swing", progress: .45, wind: orbitWind });
+    expect(stroke).toHaveBeenCalledTimes(2);
+    expect(renderer.drawFront(target, projection)).toBe(true);
+    expect(front.clip).toHaveBeenCalled();
+    expect(front.stroke).toHaveBeenCalledTimes(1);
+    // 影を先に落としてから、尻尾を描く。
+    expect(front.setTransform.mock.calls[0]![4]).toBeGreaterThan(10);
+    expect(front.setTransform.mock.calls[0]![5]).toBeGreaterThan(20);
+    expect(front.setTransform.mock.calls[1]!.slice(0, 6)).toEqual([2, 0, 0, 2, 10, 20]);
+
+    // 一周ぶんの外形を先に求められる。点の数はどのコマも同じで、手前に出るのは途中だけ。
+    const plan = renderer.planSwing(key, 12, orbitWind)!;
+    expect(plan.outlines).toHaveLength(13);
+    for (const outline of plan.outlines) expect(outline).toHaveLength(45);
+    expect(plan.front[0]).toBe(false);
+    expect(plan.front.at(-1)).toBe(false);
+    expect(plan.front.some(Boolean)).toBe(true);
+    expect([1, -1]).toContain(plan.swing);
+    // 付け根（左右の点の真ん中）は、どのコマでも同じ場所にある。
+    const rootOf = (outline: (typeof plan.outlines)[number]) =>
+      ({ x: (outline[0]!.x + outline.at(-1)!.x) / 2, y: (outline[0]!.y + outline.at(-1)!.y) / 2 });
+    const first = rootOf(plan.outlines[0]!);
+    for (const outline of plan.outlines) {
+      expect(Math.hypot(rootOf(outline).x - first.x, rootOf(outline).y - first.y)).toBeLessThan(4);
+    }
+    expect(renderer.planSwing("missing", 12, 0)).toBeUndefined();
   });
 });
