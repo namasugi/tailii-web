@@ -13,6 +13,7 @@ import { leapDurationSeconds, pinFlickDurationSeconds, revealSwayDurationSeconds
 export const kyubiAssetBase = `${import.meta.env.BASE_URL}kyubi/`;
 /** ためを保つ時間（秒）。会話を閉じる途中で開く動きを戻したとき、ここから先（ほどく部分）だけを見せる。 */
 const braceHoldSeconds = .45;
+const walkSpriteLeadMs = 15_000;
 
 /** 尻尾を一周させる指定。 */
 export interface TailSwingRun {
@@ -64,6 +65,8 @@ export function animateStage(
   showView?: (view: StageView) => void,
   floor?: HTMLElement,
   voiceAmplitude?: () => number,
+  requestWalkSprite?: () => void,
+  ensurePoseImage?: (stance: Stance) => void,
 ) {
   const tailContext = tails.getContext("2d");
   const tailRenderer = tailContext ? createTailRenderer(tailContext) : undefined;
@@ -73,7 +76,7 @@ export function animateStage(
   let inView = typeof IntersectionObserver === "undefined";
   let rig: KyubiRig | undefined;
   let loading = false;
-  const failed = new Set<string>();
+  const failed = new Map<string, "mount" | "draw">();
   let drawFailed = false;
   let contextLost = false;
   let contextGeneration = 0;
@@ -102,14 +105,16 @@ export function animateStage(
   let lastFrame: number | undefined;
   let elapsed = 0;
   const walk = createSideWalk();
-  let walkReady = false;
+  let walkImage: "idle" | "loading" | "ready" | "failed" = "idle";
+  let walkTimer: { id: ReturnType<typeof setTimeout>; started: number; counting: boolean } | undefined;
   let view: StageView | undefined;
 
   const active = () => !disposed && inView && !document.hidden;
   const rigKey = () => `${state?.stance}:${reduced}`;
   const canDrawRig = () => !!rig && !contextLost;
-  const canWalk = () => walkReady && state?.stance === "stand" && !reduced;
-  const canAnimate = () => canDrawRig() || !!(tailRenderer && state?.slots.length) || (canWalk() && isUncovered());
+  const canWalk = () => state?.stance === "stand" && !reduced && walkImage !== "failed";
+  const canAnimate = () => canDrawRig() || !!(tailRenderer && state?.slots.length)
+    || (walkImage === "ready" && canWalk() && isUncovered());
 
   function display(next: StageView) {
     if (!next.pose && !view?.pose && next.positions === view?.positions && next.focus === view?.focus) return;
@@ -150,6 +155,7 @@ export function animateStage(
     if (frameId !== undefined) cancelAnimationFrame(frameId);
     frameId = undefined;
     lastFrame = undefined;
+    stopWalkTimer();
   }
 
   function draw(now: number) {
@@ -215,11 +221,17 @@ export function animateStage(
     const walkingAllowed = canWalk();
     const interacting = interactionMs > 0 || state.poseFocused || state.attention !== undefined || !!revealSway?.dragging;
     // シート越しに見える位置や尾の形を保ち、閉じたら同じところから動かす。
-    const walkingVisible = isUncovered() && !revealSway?.dragging;
+    // 尻尾を一周させるあいだは、切り抜きに使った付け根の位置を保つ。
+    const walkingVisible = isUncovered() && !revealSway?.dragging && leap?.kind !== "brace" && leap?.kind !== "swing";
     const pose = !walkingAllowed ? undefined : walkingVisible
-      ? walk.frame(delta, walkDistance, standingScale * walkSprite.stride, interacting)
+      ? walk.frame(delta, walkDistance, standingScale * walkSprite.stride, interacting, walkImage === "ready")
       : view?.pose;
     if (!walkingAllowed) walk.reset();
+    if (walkingAllowed && walkingVisible && walkDistance > 0 && walkImage === "idle"
+      && walk.idleMs <= walkSpriteLeadMs && requestWalkSprite) {
+      walkImage = "loading";
+      requestWalkSprite();
+    }
     const turn = pose?.poseShift ?? 0;
     const [, , hipX, hipY] = walkSprite.frames[pose?.spriteFrame ?? 0]!;
     const movingLayout = pose ? {
@@ -294,14 +306,14 @@ export function animateStage(
         const drawn = rig.frame(now, reaction);
         setLive(drawn);
         if (!drawn && drawFailed) {
-          failed.add(rigKey());
+          failed.set(rigKey(), "draw");
           releaseRig();
         } else {
           drawFailed = !drawn;
           dirty = !drawn;
         }
       } catch {
-        failed.add(rigKey());
+        failed.set(rigKey(), "draw");
         releaseRig();
         setLive(false);
       }
@@ -348,9 +360,32 @@ export function animateStage(
     run.onEnd();
   }
 
+  function stopWalkTimer(wasUncovered = false) {
+    if (!walkTimer) return;
+    clearTimeout(walkTimer.id);
+    const elapsed = performance.now() - walkTimer.started;
+    if (!walkTimer.counting) interactionMs = Math.max(0, interactionMs - elapsed);
+    else if (wasUncovered || isUncovered()) walk.elapseIdle(elapsed);
+    walkTimer = undefined;
+  }
+
   function requestDraw() {
-    if (frameId === undefined && active() && (dirty || (!reduced && canAnimate()))) {
+    if (frameId !== undefined || !active()) return;
+    if (dirty || (!reduced && canAnimate())) {
+      stopWalkTimer();
       frameId = requestAnimationFrame(draw);
+    } else if (!walkTimer && requestWalkSprite && walkImage !== "ready" && canWalk() && isUncovered()
+      && walkDistance > 0 && !state?.poseFocused && state?.attention === undefined) {
+      // 立ち絵と画像待ちだけのときは毎フレーム描画せず、先読みか出発の時刻まで待つ。
+      const waiting = walk.idleMs - (walkImage === "loading" ? 0 : walkSpriteLeadMs);
+      if (waiting <= 0) return;
+      const counting = interactionMs <= 0;
+      lastFrame = undefined;
+      const id = setTimeout(() => {
+        stopWalkTimer();
+        redraw();
+      }, Math.ceil(counting ? waiting : interactionMs));
+      walkTimer = { id, started: performance.now(), counting };
     }
   }
 
@@ -366,7 +401,7 @@ export function animateStage(
       const mounted = await mount(character, {
         reducedMotion: mountReduced,
         stance,
-        partUrl: (id) => `${kyubiAssetBase}model/parts/${encodeURIComponent(id)}.png`,
+        partUrl: (id) => `${kyubiAssetBase}model/parts/${encodeURIComponent(id)}.webp`,
       });
       if (!current()) mounted.dispose();
       else {
@@ -374,7 +409,7 @@ export function animateStage(
         dirty = true;
       }
     } catch {
-      if (current()) failed.add(key);
+      if (current()) failed.set(key, "mount");
     } finally {
       loading = false;
       sync();
@@ -422,10 +457,12 @@ export function animateStage(
   function onVisibilityChange() {
     // 非表示中は散歩のコマを保持したまま、ポインターなどの一時反応だけ片付ける。
     if (!active()) clearInteraction();
+    else if (state) ensurePoseImage?.(state.stance);
     redraw();
   }
 
   function onDocumentVisibilityChange() {
+    if (!document.hidden && walkImage === "failed") walkImage = "idle";
     onVisibilityChange();
     if (!document.hidden && !view?.pose && isUncovered()) reveal("dismiss");
   }
@@ -439,6 +476,8 @@ export function animateStage(
   function onMotionChange() {
     if (reduced === motion.matches) return;
     reduced = motion.matches;
+    lastFrame = undefined;
+    if (!reduced && walkImage === "failed") walkImage = "idle";
     resetWalk();
     clearInteraction();
     releaseRig();
@@ -451,7 +490,11 @@ export function animateStage(
     contextLost = true;
     contextGeneration++;
     setLive(false);
-    if (!canAnimate() && !dirty) pause();
+    if (state && active()) ensurePoseImage?.(state.stance);
+    if (!canAnimate() && !dirty) {
+      pause();
+      requestDraw();
+    }
   }
 
   function onContextRestored() {
@@ -459,6 +502,18 @@ export function animateStage(
     failed.clear();
     drawFailed = false;
     redraw();
+  }
+
+  function onOnline() {
+    if (state && active()) ensurePoseImage?.(state.stance);
+    const retryRig = failed.get(rigKey()) === "mount";
+    // 失敗したパーツの取得を再試行する。再び失敗したら次の復帰を待つ。
+    for (const [key, reason] of failed) {
+      if (reason === "mount") failed.delete(key);
+    }
+    const retryWalk = walkImage === "failed";
+    if (retryWalk) walkImage = "idle";
+    if (retryRig || retryWalk) redraw();
   }
 
   const visibility = typeof IntersectionObserver === "undefined" ? undefined : new IntersectionObserver((entries) => {
@@ -473,6 +528,7 @@ export function animateStage(
   document.addEventListener("visibilitychange", onDocumentVisibilityChange);
   window.addEventListener("pageshow", onPageShow);
   window.addEventListener("resize", onResize);
+  window.addEventListener("online", onOnline);
   document.fonts?.addEventListener("loadingdone", onFontsLoaded);
   motion.addEventListener("change", onMotionChange);
   character.addEventListener("webglcontextlost", onContextLost);
@@ -480,8 +536,14 @@ export function animateStage(
 
   return {
     reveal,
+    syncCoverage() {
+      // 一覧を覆う前に待った時間だけ数え、シートを閉じるまで止める。
+      stopWalkTimer(true);
+      if (frameId === undefined) lastFrame = undefined;
+      redraw();
+    },
     walkImageReady(ready: boolean) {
-      walkReady = ready;
+      walkImage = ready ? "ready" : "failed";
       if (!ready) resetWalk();
       redraw();
     },
@@ -533,6 +595,7 @@ export function animateStage(
     },
     point(clientX: number, clientY: number) {
       if (reduced) return;
+      stopWalkTimer();
       pointer = stagePoint(tails.getBoundingClientRect(), clientX, clientY);
       interactionMs = 1500;
       redraw();
@@ -544,6 +607,7 @@ export function animateStage(
     },
     update(next: StageInput) {
       if (next.stance !== state?.stance) {
+        if (next.stance === "stand" && walkImage === "failed") walkImage = "idle";
         layout = undefined;
         releaseRig();
         // update は Solid のリアクティブな処理から呼ばれる。
@@ -586,6 +650,7 @@ export function animateStage(
       document.removeEventListener("visibilitychange", onDocumentVisibilityChange);
       window.removeEventListener("pageshow", onPageShow);
       window.removeEventListener("resize", onResize);
+      window.removeEventListener("online", onOnline);
       document.fonts?.removeEventListener("loadingdone", onFontsLoaded);
       motion.removeEventListener("change", onMotionChange);
       character.removeEventListener("webglcontextlost", onContextLost);

@@ -2,6 +2,7 @@
 .chat-sheet[data-swipe-dismiss] :where(.sheet-body, .chat-tape, .chat-actions, .chat-live, textarea) {
   overscroll-behavior-x: none;
 }
+.sheet.chat-sheet { width: min(100%, var(--stack-width)); }
 
 .chat-sheet .sheet-body {
   display: flex;
@@ -9,6 +10,20 @@
   gap: 8px;
   overflow: hidden auto;
   padding: 10px 12px max(10px, env(safe-area-inset-bottom));
+}
+.app-shell[data-split] .sheet.chat-sheet[data-in-pane] {
+  position: static;
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+}
+.chat-sheet[data-in-pane] > .sheet-body {
+  align-self: center;
+  width: min(100%, 800px);
+  padding-inline: clamp(12px, 2vw, 28px);
 }
 
 @media (max-height: 660px) {
@@ -351,10 +366,14 @@
   overflow-y: auto;
   overscroll-behavior-y: contain;
   overflow-anchor: none;
+  border-block: 1px solid var(--line);
+}
+.chat-tape-rows {
+  display: flow-root;
+  position: relative;
   margin: 0;
   padding: 0 4px 6px;
   list-style: none;
-  border-block: 1px solid var(--line);
 }
 .chat-older { padding: 9px 0; text-align: center; }
 .chat-older .action-button { gap: 5px; padding-inline: 7px; border-color: transparent; color: var(--muted); font-size: 13px; }

@@ -130,6 +130,21 @@ describe("元の部品から開く", () => {
     expect(geometry.inset).toEqual([800, 460, 0, 0]);
     for (const value of geometry.inset) expect(value).toBeGreaterThanOrEqual(0);
   });
+
+  it("2 列では、左の行から右列の同じ高さへ開き、題の文字を列の外に動かさない", () => {
+    const rightPane = { left: 320, top: 0, right: 900, bottom: 800 };
+    const origin = {
+      rect: { left: 12, top: 410, right: 307, bottom: 466 },
+      anchor: { left: 36, top: 418, right: 283, bottom: 436 },
+    };
+    const title = { left: 332, top: 10, right: 741, bottom: 28 };
+    expect(morphGeometry(rightPane, origin, title, true)).toEqual({
+      inset: [410, 580, 334, 0], shiftX: 0, shiftY: 408, anchorX: 0, anchored: true,
+    });
+    const band = morphGeometry(rightPane, { rect: { left: 0, top: 265, right: 319, bottom: 300 } }, undefined, true);
+    expect(band.inset).toEqual([265, 580, 500, 0]);
+    expect(band.anchored).toBe(false);
+  });
 });
 
 describe("押したときの沈み", () => {
@@ -204,6 +219,17 @@ describe("尻尾から開く", () => {
       previous = now;
     }
     expect(covered(frames.at(-1)!)).toBe(samples.length);
+  });
+
+  it.each([1, -1] as const)("付け根が別の列にあっても、払った範囲は会話列の四隅まで届く (%s)", (swing) => {
+    const pane = { left: 345, top: 10, right: 1400, bottom: 1000 };
+    const frames = sweepFrames(outlines(swing), swing, pane, front);
+    for (const x of [pane.left + 1, pane.right - 1]) {
+      for (const y of [pane.top + 1, pane.bottom - 1]) {
+        expect(winding(frames[0]!, x, y)).toBe(0);
+        expect(winding(frames.at(-1)!, x, y)).not.toBe(0);
+      }
+    }
   });
 
   it("会話の縁は、手前の尻尾の下に隠れ、奥の尻尾は覆わない", () => {

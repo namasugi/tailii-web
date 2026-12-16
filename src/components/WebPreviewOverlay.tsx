@@ -7,6 +7,8 @@ import { registerTopLayerDialog, unregisterTopLayerDialog } from "./Sheet";
 import { SignalSpinner, UiIcon } from "./UiIcon";
 import "./webPreview.css";
 
+export { createWebPreviewStore } from "../stores/webPreviewStore";
+
 export interface WebPreviewOverlayProps {
   store: WebPreviewStore;
   projectCwd?: string;

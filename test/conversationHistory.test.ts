@@ -152,6 +152,38 @@ describe("conversation history", () => {
     expect(app.url()).toBe(previousUrl);
   });
 
+  it("keeps Back available for a list sheet after the conversation closes", () => {
+    const app = setup();
+    app.open("first");
+    const settings = app.register();
+    app.route.close();
+    expect(app.current()).toBeUndefined();
+    expect(app.history.go).not.toHaveBeenCalled();
+
+    app.navigate(-1);
+    expect(settings.dismiss).toHaveBeenCalledWith(true);
+    expect(app.url()).toBe(appUrl);
+    app.flushMove();
+    expect(app.history.state).toBe(baseState);
+    expect(app.current()).toBeUndefined();
+  });
+
+  it("returns to the list when conversation-owned sheets unmount with their conversation", () => {
+    const app = setup();
+    app.open("first");
+    const child = app.register();
+    const nested = app.register();
+    app.route.close();
+    child.unregister();
+    nested.unregister();
+
+    expect(app.history.go).toHaveBeenCalledWith(-3);
+    app.flushMove();
+    expect(app.history.state).toBe(baseState);
+    expect(child.dismiss).not.toHaveBeenCalled();
+    expect(nested.dismiss).not.toHaveBeenCalled();
+  });
+
   it("opens the created conversation after the new-session sheet returns to the list entry", () => {
     const app = setup();
     app.register().unregister();

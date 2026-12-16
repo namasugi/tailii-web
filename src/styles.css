@@ -18,6 +18,7 @@
   --stamp-font: "Shippori Mincho B1", serif;
   --bottom-action-height: 47px;
   --bottom-action-area: calc(var(--bottom-action-height) + env(safe-area-inset-bottom));
+  --stack-width: 680px;
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   background: var(--bg);
@@ -44,8 +45,8 @@ html:has(.app-shell), body:has(.app-shell) {
 }
 /* スクロールする子要素にも効かせ、画像の描画面の touch-action は個別指定を優先する。 */
 :where(.app-shell, .app-shell *, .sheet, .sheet *) { touch-action: pan-x pan-y; }
-:where([data-swipe-dismiss="sheet"]),
-:where([data-swipe-dismiss="sheet"] :not([data-sheet-no-swipe], [data-sheet-no-swipe] *, textarea, input:not([data-sheet-swipe-target]), select, [contenteditable], [contenteditable] *)),
+:where([data-swipe-dismiss="sheet"]:not([data-in-pane])),
+:where([data-swipe-dismiss="sheet"]:not([data-in-pane]) :not([data-sheet-no-swipe], [data-sheet-no-swipe] *, textarea, input:not([data-sheet-swipe-target]), select, [contenteditable], [contenteditable] *)),
 :where([data-swipe-dismiss="header"] > [data-sheet-header], [data-swipe-dismiss="header"] > [data-sheet-header] *) {
   touch-action: pan-y;
 }
@@ -102,7 +103,7 @@ a { color: var(--run); }
 .app-shell {
   position: relative;
   container-type: size;
-  width: min(100%, 460px);
+  width: min(100%, var(--stack-width));
   height: var(--tailii-app-height, 100dvh);
   margin-inline: auto;
   padding-top: var(--safe-top);
@@ -114,6 +115,39 @@ a { color: var(--run); }
 .app-shell:has(.app-bottom-action) {
   padding-bottom: var(--bottom-action-area);
 }
+.app-shell[data-split] {
+  display: grid;
+  grid-template-columns: clamp(280px, calc(100% - 400px), 320px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  width: 100%;
+  padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
+  padding-bottom: 0;
+}
+@media (min-width: 1100px) {
+  .app-shell[data-split] { grid-template-columns: 360px minmax(0, 1fr); }
+}
+.app-shell[data-split] > .app-main {
+  grid-area: 1 / 1;
+  container-type: inline-size;
+  border-inline-end: 1px solid var(--line);
+}
+.app-chat-pane { display: contents; }
+.app-shell[data-split] > .app-chat-pane {
+  display: flex;
+  grid-area: 1 / 2;
+  min-width: 0;
+  min-height: 0;
+}
+.app-chat-empty { display: none; }
+.app-shell[data-split] .app-chat-empty {
+  display: grid;
+  flex: 1;
+  align-content: center;
+  justify-items: center;
+  gap: 12px;
+  color: var(--muted);
+}
+.app-chat-empty h2 { font: 700 15px var(--body-font); }
 .app-shell:has(.app-bottom-action) :where(.app-main, .app-main *, .app-bottom-action, .app-bottom-action *) {
   -webkit-user-select: none;
   user-select: none;
@@ -130,8 +164,9 @@ a { color: var(--run); }
   top: var(--tailii-search-top, 0px);
   padding-top: max(0px, calc(var(--safe-top) - var(--tailii-search-top, 0px)));
   overflow: clip;
-  touch-action: none;
 }
+.app-shell[data-search-active]:not([data-split]),
+.app-shell[data-search-active][data-split] > .app-main { touch-action: none; }
 :root[data-tailii-keyboard] .app-shell:has(.app-bottom-action),
 .app-shell[data-search-active]:has(.app-bottom-action) { padding-bottom: 0; }
 :root[data-tailii-keyboard] .app-bottom-action,
@@ -247,7 +282,7 @@ a { color: var(--run); }
   position: absolute;
   z-index: 3;
   inset: auto 0 0;
-  width: min(100%, 460px);
+  width: min(100%, var(--stack-width));
   margin-inline: auto;
   border-top: 1px solid var(--line);
   padding-bottom: env(safe-area-inset-bottom);
@@ -278,8 +313,9 @@ a { color: var(--run); }
   .header-actions button:hover, .header-return:hover { background: var(--surface-live); }
   .app-bottom-action button:hover span { background: var(--you); color: var(--bg); }
 }
-body:has(.sheet[open]) .app-bottom-action { pointer-events: none; }
-body:has(.sheet[open]:not([data-motion="exit"]):not([data-morph][data-motion="enter"]):not([data-swipe-dismiss][data-swipe])) .app-bottom-action { visibility: hidden; }
+body:has(.sheet[open]:not([data-in-pane])) .app-bottom-action { pointer-events: none; }
+body:has(.sheet[open]:not([data-in-pane], [data-motion="exit"], [data-morph][data-motion="enter"], [data-swipe-dismiss][data-swipe])) .app-bottom-action { visibility: hidden; }
+.app-shell[data-split] .app-bottom-action { position: relative; flex: none; width: 100%; }
 .app-bottom-action.direct-api-entry {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, .88fr);
@@ -367,6 +403,9 @@ body:has(.sheet[open]:not([data-motion="exit"]):not([data-morph][data-motion="en
 }
 .app-main:has(.app-alert) .kyubi-stage {
   --kyubi-stage-space: clamp(100px, calc(100dvh - 545px), 335px);
+}
+.app-shell[data-split] > .app-main .kyubi-stage {
+  --kyubi-stage-space: clamp(100px, calc(100dvh - 470px), 250px);
 }
 .kyubi-display {
   --kyubi-art-width: min(100cqw, var(--kyubi-stage-art-width));
@@ -763,6 +802,10 @@ button.approval-strip:focus-visible { outline-color: var(--bg); }
 .session-snippet { color: var(--muted); font-size: 13px; }
 .session-recovery { color: var(--bone); }
 .session-row time { flex: 0 0 auto; color: var(--muted); font-size: 11px; }
+.app-shell[data-split] .session-row[data-current] {
+  background: var(--surface-live);
+  box-shadow: inset -3px 0 var(--run);
+}
 .search-result-heading { padding: 7px 4px; border-bottom: 1px solid var(--line); color: var(--muted); }
 .search-result-heading p { font-size: 13px; }
 .empty-state { color: var(--muted); padding: 16px 4px; }
@@ -923,7 +966,7 @@ button.approval-strip:focus-visible { outline-color: var(--bg); }
   overflow: auto;
   padding: 18px 14px max(16px, env(safe-area-inset-bottom));
 }
-.sheet.app-plane-sheet { border: 0; overscroll-behavior-x: none; }
+.sheet.app-plane-sheet { border: 0; overscroll-behavior-x: none; container-type: inline-size; }
 .app-plane-sheet[data-swipe] { box-shadow: -1px 0 var(--err), -10px 0 22px rgb(0 0 0 / .36); }
 .app-plane-sheet > .sheet-body {
   display: flex;
@@ -1188,7 +1231,7 @@ button.approval-strip:focus-visible { outline-color: var(--bg); }
   white-space: nowrap;
   font: 800 16px/1 var(--stamp-font);
 }
-@media (max-width: 390px) {
+@container (max-width: 390px) {
   .app-header { gap: 4px; padding-inline: 10px; }
   .tailii-heading { flex-basis: 106px; }
   .header-actions button { min-width: 40px; padding-inline: 5px; }

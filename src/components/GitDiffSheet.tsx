@@ -8,6 +8,8 @@ import { Sheet } from "./Sheet";
 import { SignalSpinner, UiIcon } from "./UiIcon";
 import "./gitDiff.css";
 
+export { createGitDiffStore } from "../stores/gitDiffStore";
+
 const INITIAL_DIFF_LINES_PER_FILE = 400;
 const DIFF_LINES_STEP = 800;
 

@@ -231,6 +231,77 @@ describe("会話の履歴", () => {
     } finally { store.dispose(); }
   });
 
+  it("送信中の会話に戻ると完了まで再送を止め、他の会話の送信結果は表示しない", async () => {
+    const { store, socket } = setup();
+    const first = item("first");
+    const second = item("second");
+    const select = async (row: SessionListItem) => {
+      store.openDetail(row);
+      const attach = await reachAttach(socket, row);
+      socket.deliver(stopList(attach.id, row));
+      await Promise.resolve();
+      expect(store.chat.link()).toBe("ready");
+    };
+    try {
+      await select(first);
+      const firstSend = store.chat.send("最初の指示");
+      const firstRequest = socket.last("chat_send");
+
+      await select(second);
+      expect(store.chat.sending()).toBe(false);
+      const secondSend = store.chat.send("別の指示");
+      const secondRequest = socket.last("chat_send");
+      expect(secondRequest.session).toBe(second.sessionName);
+
+      await select(first);
+      expect(store.chat.sending()).toBe(true);
+      await expect(store.chat.send("重複する指示")).resolves.toBe(false);
+      expect(socket.sent.filter(frame => frame.type === "chat_send")).toHaveLength(2);
+
+      socket.deliver({ type: "chat_send_result", v: 2, id: secondRequest.id, status: "failed", error: "別の会話の送信エラー" });
+      await expect(secondSend).resolves.toBe(false);
+      expect(store.chat.sending()).toBe(true);
+      expect(store.chat.error()).toBeUndefined();
+
+      socket.deliver({ type: "chat_send_result", v: 2, id: firstRequest.id, status: "failed", error: "最初の会話の送信エラー" });
+      await expect(firstSend).resolves.toBe(false);
+      expect(store.chat.sending()).toBe(false);
+      expect(store.chat.error()).toBe("最初の会話の送信エラー");
+    } finally { store.dispose(); }
+  });
+
+  it("送信中の会話に戻って切断された後、再接続すると送信し直せる", async () => {
+    vi.useFakeTimers();
+    const { store, socket, sockets } = setup();
+    try {
+      const first = item("first");
+      store.openDetail(first);
+      const attach = await reachAttach(socket, first);
+      socket.deliver(stopList(attach.id, first));
+      await Promise.resolve();
+      const sending = store.chat.send("切断前の指示");
+      socket.last("chat_send");
+      store.openDetail(item("second"));
+      store.openDetail(first);
+      expect(store.chat.sending()).toBe(true);
+
+      socket.fail();
+      await expect(sending).resolves.toBe(false);
+      expect(store.chat.sending()).toBe(false);
+      await vi.advanceTimersByTimeAsync(1_000);
+      const replacement = sockets[1]!;
+      replacement.open();
+      const reattach = await reachAttach(replacement, first);
+      replacement.deliver(stopList(reattach.id, first));
+      await Promise.resolve();
+      expect(store.chat.sending()).toBe(false);
+      const retry = store.chat.send("接続後の指示");
+      const request = replacement.last("chat_send");
+      replacement.deliver({ type: "chat_send_result", v: 2, id: request.id, status: "accepted" });
+      await expect(retry).resolves.toBe(true);
+    } finally { store.dispose(); }
+  });
+
   it("停止中の会話は、会話を開くだけでは起動しない", () => {
     const { store, socket } = setup();
     try {

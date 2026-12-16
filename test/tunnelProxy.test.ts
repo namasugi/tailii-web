@@ -151,6 +151,12 @@ describe("tunnelProxy & webPreviewStore", () => {
     }
     expect(store.previews()).toHaveLength(MAX_WEB_PREVIEWS);
     expect(store.presented()).toBe(true);
+    store.open("/Users/demo/project/preview.html", "html");
+    expect(store.selected()).toMatchObject({
+      kind: "html",
+      phase: "ready",
+      iframeUrl: expect.stringMatching(/^data:text\/html/),
+    });
     store.minimize();
     expect(store.presented()).toBe(false);
     store.restore();

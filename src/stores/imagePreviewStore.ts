@@ -1,10 +1,10 @@
 import { createSignal } from "solid-js";
+import { basenameFromPath, decodeBase64ImageUrl } from "../domain/hostFiles";
 import { t } from "../i18n/locale";
 import type { WsClient } from "../protocol/wsClient";
 
 export const MAX_IMAGE_PREVIEW_TABS = 10;
 const MAX_IMAGE_FETCH_BYTES = 50_000_000;
-const pngHeader = [137, 80, 78, 71, 13, 10, 26, 10];
 
 export interface ImageGalleryItem {
   id: string;
@@ -28,29 +28,6 @@ export interface LoadedImageState {
   mime?: string;
   loading: boolean;
   error?: string;
-}
-
-export function decodeBase64ImageUrl(base64: string, fallbackMime?: string): string | undefined {
-  if (!base64) return undefined;
-  try {
-    const head = atob(base64.slice(0, 24));
-    const mime = head.startsWith(String.fromCharCode(...pngHeader)) ? "image/png"
-      : head.startsWith("\xff\xd8\xff") ? "image/jpeg"
-        : (head.startsWith("GIF87a") || head.startsWith("GIF89a")) ? "image/gif"
-          : head.startsWith("RIFF") && head.slice(8, 12) === "WEBP" ? "image/webp"
-            : head.slice(4, 8) === "ftyp" && /^(heic|heix|mif1|msf1|avif)$/.test(head.slice(8, 12))
-              ? (head.slice(8, 12) === "avif" ? "image/avif" : "image/heic")
-              : fallbackMime;
-    return mime ? `data:${mime};base64,${base64}` : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-export function basenameFromPath(path?: string): string {
-  if (!path) return t("画像", "Image");
-  const parts = path.split(/[/\\]/).filter(Boolean);
-  return parts.at(-1) || t("画像", "Image");
 }
 
 function decodeBase64Bytes(data: string): Uint8Array<ArrayBuffer> {

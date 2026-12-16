@@ -179,6 +179,14 @@ export function bindSheetSwipe(
   document.addEventListener("pointerdown", cancelWhenAnotherTouchStarts, { capture: true, passive: true });
 
   return {
+    reset(): void {
+      const active = gesture;
+      gesture = undefined;
+      if (active && dialog.hasPointerCapture(active.id)) dialog.releasePointerCapture(active.id);
+      window.clearTimeout(returnTimer);
+      if (dialog.dataset.swipe === "drag") onPreview();
+      resetMotion();
+    },
     startExit(): boolean {
       if (!dialog.dataset.swipe) return false;
       gesture = undefined;

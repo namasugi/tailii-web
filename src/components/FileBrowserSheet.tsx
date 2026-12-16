@@ -1,23 +1,24 @@
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
-import { For, Show } from "@solidjs/web";
+import { For, Show, type JSX } from "@solidjs/web";
 import { t } from "../i18n/locale";
 import { formatAttachmentBytes } from "../domain/chatAttachments";
+import { basenameFromPath, classifyFileName, joinHostPath, parentDirPath, relativeToRoot } from "../domain/hostFiles";
 import type { FileEntry } from "../protocol/workspaceWire";
-import {
-  classifyFileName, joinHostPath, MAX_FILE_BROWSER_TABS, parentDirPath, relativeToRoot,
-  type FileBrowserStore,
-} from "../stores/fileBrowserStore";
-import { basenameFromPath, type ImageGalleryItem } from "../stores/imagePreviewStore";
+import { MAX_FILE_BROWSER_TABS, type FileBrowserStore } from "../stores/fileBrowserStore";
+import type { ImageGalleryItem } from "../stores/imagePreviewStore";
 import { ApiIcon } from "./ApiIcon";
 import { Sheet } from "./Sheet";
 import { SignalSpinner, UiIcon } from "./UiIcon";
 import "./fileBrowser.css";
+
+export { createFileBrowserStore } from "../stores/fileBrowserStore";
 
 const INITIAL_VISIBLE_LINES = 500;
 const LINES_STEP = 1000;
 
 export interface FileBrowserSheetProps {
   store: FileBrowserStore;
+  previewAlert?: JSX.Element;
   onMinimize: () => void;
   onOpenImages: (items: ImageGalleryItem[], index: number, tabId?: string) => void;
   onOpenMedia: (path: string, playlist: { path: string; name: string; kind: "video" | "audio" }[]) => void;
@@ -91,7 +92,6 @@ function FilePreviewImage(props: { url: string; path: string; onExpand: () => vo
 export function FileBrowserSheet(props: FileBrowserSheetProps) {
   const [copiedMsg, setCopiedMsg] = createSignal<string>();
   const [visibleLines, setVisibleLines] = createSignal(INITIAL_VISIBLE_LINES);
-  let searchTimer: ReturnType<typeof setTimeout> | undefined;
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
   let scrollLineRaf: number | undefined;
   let previewScroller: HTMLDivElement | undefined;
@@ -112,7 +112,6 @@ export function FileBrowserSheet(props: FileBrowserSheetProps) {
   });
 
   onCleanup(() => {
-    clearTimeout(searchTimer);
     clearTimeout(copyTimer);
     if (scrollLineRaf !== undefined) cancelAnimationFrame(scrollLineRaf);
   });
@@ -262,12 +261,13 @@ export function FileBrowserSheet(props: FileBrowserSheetProps) {
       <Show when={tab()}>
         {current => (
           <div class="fb-shell">
+            {props.previewAlert}
             <Show when={props.store.tabs().length > 1 || props.store.tabs().length < MAX_FILE_BROWSER_TABS}>
               <div class="fb-tabs" role="tablist" aria-label={t("タブ", "Tabs")} data-sheet-no-swipe="">
                 <For each={props.store.tabs()}>{item => (
                   <div class="fb-tab" data-active={item.id === current().id ? "true" : undefined}>
                     <button type="button" role="tab" aria-selected={item.id === current().id ? "true" : "false"}
-                      onClick={() => { clearTimeout(searchTimer); props.store.selectTab(item.id); }}>
+                      onClick={() => props.store.selectTab(item.id)}>
                       {basenameFromPath(item.preview?.path ?? item.currentPath)}
                     </button>
                     <Show when={props.store.tabs().length > 1}>
@@ -318,13 +318,7 @@ export function FileBrowserSheet(props: FileBrowserSheetProps) {
                     placeholder={t("検索", "Search")}
                     aria-label={t("ファイル検索", "Search files")}
                     value={current().searchQuery}
-                    onInput={event => {
-                      const val = event.currentTarget.value;
-                      const tabId = current().id;
-                      props.store.setSearchQuery(tabId, val);
-                      clearTimeout(searchTimer);
-                      searchTimer = setTimeout(() => void props.store.search(tabId, val), 250);
-                    }}
+                    onInput={event => props.store.setSearchQuery(current().id, event.currentTarget.value)}
                   />
                   <Show when={current().searching}><SignalSpinner size={14} /></Show>
                 </div>

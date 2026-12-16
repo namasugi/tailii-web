@@ -10,7 +10,7 @@ import { sampleWalkCycle, standingFloorRatio, walkSprite, walkSpriteStyle, walkT
 import { createStancePress } from "../src/kyubi/stancePress";
 import {
   characterLayout, characterState, lookTowards, readStance, saveStance,
-  stageHeight, stagePoint, stageViewport, stageWidth, tailPositions, type Stance,
+  stageHeight, stagePoint, stageViewport, stageWidth, stanceLayout, stances, tailPositions, type Stance,
 } from "../src/kyubi/stageLayout";
 
 const { mount, drawTails } = vi.hoisted(() => ({ mount: vi.fn(), drawTails: vi.fn() }));
@@ -21,6 +21,14 @@ function slot(state: KyubiTailSlot["state"], number: number): KyubiTailSlot {
   const id = String(number);
   const [item] = normalizeSessionList([{ sessionId: id, title: id, cwd: "/test" }], []);
   return { state, item: item!, number, snippet: "現在の作業" };
+}
+
+function expectLosslessWebp(url: URL): void {
+  expect(url.pathname).toMatch(/\.webp$/);
+  const image = readFileSync(url);
+  expect(image.toString("ascii", 0, 4), url.pathname).toBe("RIFF");
+  // メタデータなしの可逆 WebP は、最初のチャンクが VP8L になる。
+  expect(image.toString("ascii", 8, 16), url.pathname).toBe("WEBPVP8L");
 }
 
 describe("九尾ステージの配置と反応", () => {
@@ -94,6 +102,11 @@ describe("九尾ステージの配置と反応", () => {
     });
     expect(() => saveStance("lie")).not.toThrow();
     expect(readStance()).toBe("stand");
+  });
+
+  it("各姿勢の静止画が可逆 WebP として存在する", () => {
+    const assets = new URL("../public/kyubi/", import.meta.url);
+    for (const stance of stances) expectLosslessWebp(new URL(stanceLayout[stance].image, assets));
   });
 
   it("キャラの短いタップとキーボードで姿勢を切り替え、なぞりやスクロールを除く", () => {
@@ -311,7 +324,10 @@ type TailDraw = ReturnType<typeof createTailRenderer>["draw"];
 
 function browser(
   reduced = false, initiallyInView = true, stance: Stance = "stand",
-  options: { initial?: Partial<StageUpdate>; drawTails?: boolean; isUncovered?: () => boolean; width?: number } = {},
+  options: {
+    initial?: Partial<StageUpdate>; drawTails?: boolean; isUncovered?: () => boolean; width?: number;
+    requestWalkSprite?: () => void; ensurePoseImage?: (stance: Stance) => void;
+  } = {},
 ) {
   let nextFrame = 0;
   const frames = new Map<number, FrameRequestCallback>();
@@ -348,7 +364,7 @@ function browser(
   const showView = vi.fn<(view: StageView) => void>();
   const stage = animateStage(
     tailCanvas as unknown as HTMLCanvasElement, characterCanvas as unknown as HTMLCanvasElement, showTails, showCharacter,
-    options.isUncovered, showView,
+    options.isUncovered, showView, undefined, undefined, options.requestWalkSprite, options.ensurePoseImage,
   );
   const inView = (isIntersecting: boolean) => {
     observeVisibility?.([{ isIntersecting } as IntersectionObserverEntry], {} as IntersectionObserver);
@@ -377,6 +393,19 @@ describe("九尾ステージの描画ライフサイクル", () => {
     drawTails.mockReset();
   });
 
+  it.each([
+    { stance: "stand", part: "eye_R_jito_iris" },
+    { stance: "lie", part: "lie_body" },
+  ] as const)("partUrl が $stance の可逆 WebP のパーツを指す", async ({ stance, part }) => {
+    mount.mockResolvedValue({ frame: vi.fn(() => true), dispose: vi.fn() });
+    const page = browser(true, true, stance);
+    await vi.dynamicImportSettled();
+    expect(mount).toHaveBeenCalledOnce();
+    const partUrl = mount.mock.lastCall![1].partUrl(part);
+    expectLosslessWebp(new URL(`../public${partUrl}`, import.meta.url));
+    page.stage.dispose();
+  });
+
   it.each([-1, 1] as const)("静かな待機から端へ歩き、尾を内側に広げ、しばらく留まってから帰る (%s)", async (side) => {
     vi.spyOn(Math, "random").mockReturnValue(side === -1 ? 0 : .5);
     try {
@@ -384,10 +413,12 @@ describe("九尾ステージの描画ライフサイクル", () => {
       mount.mockResolvedValue(rig);
       const positions = tailPositions(9);
       const slots = positions.map((_, index) => slot("idle", index + 1));
+      const requestWalkSprite = vi.fn();
       const page = browser(false, true, "stand", {
         initial: { slots, positions },
         drawTails: true,
         width: 460,
+        requestWalkSprite,
       });
       await vi.dynamicImportSettled();
       let time = 0;
@@ -395,11 +426,14 @@ describe("九尾ステージの描画ライフサイクル", () => {
         for (let n = 0; n < milliseconds; n += 50) page.frame(time += 50);
         return page.showView.mock.lastCall?.[0];
       };
-      expect(advance(60_000)?.pose).toBeUndefined();
-
-      page.stage.walkImageReady(true);
       const wait = side === -1 ? 45_000 : 60_000;
-      expect(advance(wait - 50)?.pose).toBeUndefined();
+      page.frame(0);
+      expect(advance(wait - 15_050)?.pose).toBeUndefined();
+      expect(requestWalkSprite).not.toHaveBeenCalled();
+      expect(advance(50)?.pose).toBeUndefined();
+      expect(requestWalkSprite).toHaveBeenCalledOnce();
+      page.stage.walkImageReady(true);
+      expect(advance(14_950)?.pose).toBeUndefined();
       expect(advance(50)?.pose).toMatchObject({ offset: 0, facing: undefined, phase: "anticipate", tuck: 0 });
       expect((advance(100)?.pose?.lookAhead ?? 0) * side).toBeGreaterThan(.8);
 
@@ -444,6 +478,242 @@ describe("九尾ステージの描画ライフサイクル", () => {
       expect(advance(74_000)?.pose).toBeUndefined();
       page.stage.dispose();
     } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it.each([
+    { stance: "lie", reduced: false },
+    { stance: "stand", reduced: true },
+  ] as const)("歩けないときはスプライトを取得しない ($stance, reduced=$reduced)", async ({ stance, reduced }) => {
+    const requestWalkSprite = vi.fn();
+    mount.mockResolvedValue({ frame: vi.fn(() => true), dispose: vi.fn() });
+    const page = browser(reduced, true, stance, { requestWalkSprite });
+    await vi.dynamicImportSettled();
+    for (let now = 0; now <= 100_000; now += 50) page.frame(now);
+    expect(requestWalkSprite).not.toHaveBeenCalled();
+    page.stage.dispose();
+  });
+
+  it("動きを減らす設定で先読みの時計を止め、元に戻してから残り時間を数える", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    try {
+      const requestWalkSprite = vi.fn();
+      mount.mockResolvedValue({ frame: vi.fn(() => true), dispose: vi.fn() });
+      const page = browser(false, true, "stand", { requestWalkSprite });
+      await vi.dynamicImportSettled();
+      for (let now = 0; now <= 15_000; now += 50) page.frame(now);
+
+      page.media.matches = true;
+      page.media.dispatchEvent(new Event("change"));
+      await vi.dynamicImportSettled();
+      for (let now = 15_050; now <= 65_000; now += 50) page.frame(now);
+      expect(requestWalkSprite).not.toHaveBeenCalled();
+
+      page.media.matches = false;
+      page.media.dispatchEvent(new Event("change"));
+      await vi.dynamicImportSettled();
+      for (let now = 65_050; now < 79_950; now += 50) page.frame(now);
+      expect(requestWalkSprite).not.toHaveBeenCalled();
+      for (let now = 79_950; now <= 80_100; now += 50) page.frame(now);
+      expect(requestWalkSprite).toHaveBeenCalledOnce();
+      page.stage.dispose();
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("WebGL も尾もないときは画像待ちをタイマーで数え、読み込みが遅れたら準備後に一歩目へ進む", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    try {
+      mount.mockRejectedValue(new Error("WebGL unavailable"));
+      const requestWalkSprite = vi.fn();
+      const page = browser(false, true, "stand", { requestWalkSprite });
+      await vi.dynamicImportSettled();
+      page.frame(0);
+      expect(page.frames.size).toBe(0);
+      vi.advanceTimersByTime(29_999);
+      expect(requestWalkSprite).not.toHaveBeenCalled();
+      expect(page.frames.size).toBe(0);
+
+      vi.advanceTimersByTime(1);
+      page.frame(30_000);
+      expect(requestWalkSprite).toHaveBeenCalledOnce();
+      expect(page.showView.mock.lastCall?.[0].pose).toBeUndefined();
+      expect(page.frames.size).toBe(0);
+
+      vi.advanceTimersByTime(20_000);
+      page.frame(50_000);
+      expect(page.showView.mock.lastCall?.[0].pose).toBeUndefined();
+      expect(page.frames.size).toBe(0);
+
+      page.stage.walkImageReady(true);
+      page.frame(50_016);
+      expect(page.showView.mock.lastCall?.[0].pose).toMatchObject({ phase: "anticipate", offset: 0 });
+      expect(requestWalkSprite).toHaveBeenCalledOnce();
+      page.stage.dispose();
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("先読み前に WebGL が失われても、静止画で待機を続けてスプライトを取得する", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    try {
+      mount.mockResolvedValue({ frame: vi.fn(() => true), dispose: vi.fn() });
+      const requestWalkSprite = vi.fn();
+      const page = browser(false, true, "stand", { requestWalkSprite });
+      await vi.dynamicImportSettled();
+      page.frame(0);
+      page.characterCanvas.dispatchEvent(new Event("webglcontextlost", { cancelable: true }));
+      expect(page.showCharacter).toHaveBeenLastCalledWith(false);
+      expect(page.frames.size).toBe(0);
+
+      vi.advanceTimersByTime(30_000);
+      page.frame(30_000);
+      expect(requestWalkSprite).toHaveBeenCalledOnce();
+      expect(page.showView.mock.lastCall?.[0].pose).toBeUndefined();
+      page.stage.dispose();
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("歩行画像の失敗後は静止画を保ち、接続復帰で1回だけ読み直す", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    try {
+      mount.mockRejectedValue(new Error("WebGL unavailable"));
+      const requestWalkSprite = vi.fn();
+      const page = browser(false, true, "stand", { requestWalkSprite });
+      await vi.dynamicImportSettled();
+      page.frame(0);
+      vi.advanceTimersByTime(30_000);
+      page.frame(30_000);
+
+      page.stage.walkImageReady(false);
+      page.frame(30_016);
+      vi.advanceTimersByTime(45_000);
+      expect(requestWalkSprite).toHaveBeenCalledOnce();
+      expect(page.frames.size).toBe(0);
+      expect(page.showView.mock.lastCall?.[0].pose).toBeUndefined();
+
+      page.viewport.dispatchEvent(new Event("online"));
+      page.frame(75_016);
+      page.viewport.dispatchEvent(new Event("online"));
+      page.frame(75_032);
+      expect(requestWalkSprite).toHaveBeenCalledTimes(2);
+      expect(page.showView.mock.lastCall?.[0].pose).toBeUndefined();
+      page.stage.dispose();
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("静止画のまま背景タブと動き軽減を切り替えても、先読みの待機を二重に進めない", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    try {
+      mount.mockRejectedValue(new Error("WebGL unavailable"));
+      const requestWalkSprite = vi.fn();
+      const page = browser(false, true, "stand", { requestWalkSprite });
+      await vi.dynamicImportSettled();
+      page.frame(0);
+      vi.advanceTimersByTime(10_000);
+      page.doc.hidden = true;
+      page.doc.dispatchEvent(new Event("visibilitychange"));
+      vi.advanceTimersByTime(40_000);
+
+      page.media.matches = true;
+      page.media.dispatchEvent(new Event("change"));
+      page.doc.hidden = false;
+      page.doc.dispatchEvent(new Event("visibilitychange"));
+      await vi.dynamicImportSettled();
+      page.frame(50_000);
+      vi.advanceTimersByTime(40_000);
+      expect(requestWalkSprite).not.toHaveBeenCalled();
+
+      page.media.matches = false;
+      page.media.dispatchEvent(new Event("change"));
+      page.frame(90_000);
+      vi.advanceTimersByTime(19_999);
+      expect(page.frames.size).toBe(0);
+      expect(requestWalkSprite).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      page.frame(110_000);
+      expect(requestWalkSprite).toHaveBeenCalledOnce();
+      page.stage.dispose();
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("静止画で操作直後に画面をリサイズしても、操作後の待機を数え直さない", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    try {
+      mount.mockRejectedValue(new Error("WebGL unavailable"));
+      const requestWalkSprite = vi.fn();
+      const page = browser(false, true, "stand", { requestWalkSprite });
+      await vi.dynamicImportSettled();
+      page.frame(0);
+      vi.advanceTimersByTime(1_000);
+      page.stage.point(100, 100);
+      page.frame(1_000);
+      vi.advanceTimersByTime(500);
+      page.viewport.dispatchEvent(new Event("resize"));
+      page.frame(1_500);
+      vi.advanceTimersByTime(1_000);
+      page.frame(2_500);
+
+      vi.advanceTimersByTime(28_999);
+      expect(requestWalkSprite).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      page.frame(31_500);
+      expect(requestWalkSprite).toHaveBeenCalledOnce();
+      page.stage.dispose();
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("静止画の歩行待ちはモーダルで覆われている間だけ止まる", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    try {
+      mount.mockRejectedValue(new Error("WebGL unavailable"));
+      let uncovered = true;
+      const requestWalkSprite = vi.fn();
+      const page = browser(false, true, "stand", { isUncovered: () => uncovered, requestWalkSprite });
+      await vi.dynamicImportSettled();
+      page.frame(0);
+      vi.advanceTimersByTime(10_000);
+
+      uncovered = false;
+      page.stage.syncCoverage();
+      page.frame(10_000);
+      vi.advanceTimersByTime(10_000);
+      expect(page.frames.size).toBe(0);
+
+      uncovered = true;
+      page.stage.syncCoverage();
+      page.frame(20_000);
+      vi.advanceTimersByTime(19_999);
+      expect(page.frames.size).toBe(0);
+      expect(requestWalkSprite).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      page.frame(40_000);
+      expect(requestWalkSprite).toHaveBeenCalledOnce();
+      page.stage.dispose();
+    } finally {
+      vi.useRealTimers();
       vi.restoreAllMocks();
     }
   });
@@ -801,7 +1071,7 @@ describe("九尾ステージの描画ライフサイクル", () => {
     await vi.dynamicImportSettled();
     expect(animated.dispose).toHaveBeenCalledOnce();
     expect(mount.mock.lastCall?.[1]).toMatchObject({ reducedMotion: true });
-    expect(mount.mock.lastCall?.[1].partUrl("eye_R_jito_iris")).toBe("/kyubi/model/parts/eye_R_jito_iris.png");
+    expect(mount.mock.lastCall?.[1].partUrl("eye_R_jito_iris")).toBe("/kyubi/model/parts/eye_R_jito_iris.webp");
     page.frame();
     expect(still.frame).toHaveBeenCalledOnce();
     expect(page.frames.size).toBe(0);
@@ -829,6 +1099,51 @@ describe("九尾ステージの描画ライフサイクル", () => {
     page.stage.dispose();
   });
 
+  it("再接続・タブ復帰・WebGL 喪失で現在の姿勢の静止画を確保する", async () => {
+    mount.mockResolvedValue({ frame: vi.fn(() => true), dispose: vi.fn() });
+    const ensurePoseImage = vi.fn();
+    const page = browser(true, true, "stand", { ensurePoseImage });
+    await vi.dynamicImportSettled();
+    ensurePoseImage.mockClear();
+
+    page.viewport.dispatchEvent(new Event("online"));
+    expect(ensurePoseImage).toHaveBeenCalledExactlyOnceWith("stand");
+
+    page.update({ stance: "lie" });
+    await vi.dynamicImportSettled();
+    ensurePoseImage.mockClear();
+    page.doc.hidden = true;
+    page.doc.dispatchEvent(new Event("visibilitychange"));
+    page.viewport.dispatchEvent(new Event("online"));
+    expect(ensurePoseImage).not.toHaveBeenCalled();
+    page.doc.hidden = false;
+    page.doc.dispatchEvent(new Event("visibilitychange"));
+    expect(ensurePoseImage).toHaveBeenCalledExactlyOnceWith("lie");
+
+    ensurePoseImage.mockClear();
+    page.characterCanvas.dispatchEvent(new Event("webglcontextlost", { cancelable: true }));
+    expect(ensurePoseImage).toHaveBeenCalledExactlyOnceWith("lie");
+    page.stage.dispose();
+  });
+
+  it("パーツの読み込みが失敗したリグを再接続時に読み直し、描画へ戻す", async () => {
+    const rig = { frame: vi.fn(() => true), dispose: vi.fn() };
+    mount.mockRejectedValueOnce(new Error("Part image unavailable")).mockResolvedValueOnce(rig);
+    const page = browser();
+    await vi.dynamicImportSettled();
+    page.frame();
+    expect(mount).toHaveBeenCalledOnce();
+    expect(page.showCharacter).not.toHaveBeenCalledWith(true);
+
+    page.viewport.dispatchEvent(new Event("online"));
+    page.viewport.dispatchEvent(new Event("online"));
+    await vi.dynamicImportSettled();
+    page.frame(34);
+    expect(mount).toHaveBeenCalledTimes(2);
+    expect(page.showCharacter).toHaveBeenLastCalledWith(true);
+    page.stage.dispose();
+  });
+
   it("WebGL を作れなくても静止画への切り替えを保ち、繰り返し試行しない", async () => {
     mount.mockRejectedValue(new Error("WebGL unavailable"));
     const page = browser();
@@ -844,6 +1159,13 @@ describe("九尾ステージの描画ライフサイクル", () => {
     expect(page.showCharacter).not.toHaveBeenCalledWith(true);
     expect(page.frames.size).toBe(0);
     expect(mount.mock.calls.map(([, options]) => options.stance)).toEqual(["stand", "lie"]);
+    page.viewport.dispatchEvent(new Event("online"));
+    page.viewport.dispatchEvent(new Event("online"));
+    await vi.dynamicImportSettled();
+    page.frame(85);
+    page.frame(102);
+    expect(mount.mock.calls.map(([, options]) => options.stance)).toEqual(["stand", "lie", "stand"]);
+    expect(page.frames.size).toBe(0);
     page.stage.dispose();
   });
 

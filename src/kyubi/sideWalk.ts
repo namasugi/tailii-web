@@ -72,12 +72,19 @@ export function createSideWalk(random = Math.random) {
     visit = undefined;
   }
 
+  function elapseIdle(delta: number): number {
+    idle = Math.max(0, idle - delta);
+    return idle;
+  }
+
   return {
     reset,
-    frame(delta: number, distance: number, stride: number, interacting: boolean): WalkPose | undefined {
+    elapseIdle,
+    get idleMs() { return idle; },
+    frame(delta: number, distance: number, stride: number, interacting: boolean, spriteReady = true): WalkPose | undefined {
       if (distance <= 0 || stride <= 0) return;
       if (!visit) {
-        if (interacting || (idle -= delta) > 0) return;
+        if (interacting || elapseIdle(delta) > 0 || !spriteReady) return;
         const side: Side = random() < .5 ? -1 : 1;
         const route: WalkStop[] = random() >= 2 / 3 ? [0, side, opposite(side), 0] : [0, side, 0];
         visit = {

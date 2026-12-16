@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { ChatTimeline } from "../src/domain/chatTimeline";
+import { decodeBase64ImageUrl } from "../src/domain/hostFiles";
 import {
-  createImagePreviewStore, decodeBase64ImageUrl, fetchHostImageById, MAX_IMAGE_PREVIEW_TABS,
+  createImagePreviewStore, fetchHostImageById, MAX_IMAGE_PREVIEW_TABS,
 } from "../src/stores/imagePreviewStore";
 import type { ControlMessage } from "../src/protocol/messages";
 import type { WsClient } from "../src/protocol/wsClient";

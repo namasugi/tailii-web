@@ -43,7 +43,7 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
   let attaching = false;
   let generation = 0;
   let resolvingReview: Conversation | undefined;
-  let inFlightSend: { conversation: Conversation } | undefined;
+  const inFlightSends = new Map<string, symbol>();
   let inFlightApiAction: { conversation: Conversation } | undefined;
   let previewSequence = -1;
   let cliProcessing: boolean | undefined;
@@ -422,6 +422,7 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
     if (current?.item.key === item.key) return;
     leave();
     current = { item, session: item.sessionName, timeline: new ChatTimeline(), attached: false, demoPage: 0 };
+    setSending(inFlightSends.has(item.key));
     settings.select(item, isDemo());
     review.select(item);
     if (!isDemo()) {
@@ -769,7 +770,9 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
     }
   }
 
-  function clearPendingInitialMessages(): void {
+  function resetEndpoint(): void {
+    leave();
+    inFlightSends.clear();
     pendingInitialMessages.clear();
     pendingRetryMeta = undefined;
   }
@@ -828,7 +831,7 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
   ): Promise<boolean> {
     const conversation = current;
     const images = options?.images?.length ? options.images : undefined;
-    if (!conversation || (!text.trim() && !images) || inFlightSend?.conversation === conversation
+    if (!conversation || (!text.trim() && !images) || inFlightSends.has(conversation.item.key)
       || linkValue !== "ready" || pendingApiConfig || routeSwitch) return false;
     if (conversation.item.api && (!apiStatusFreshValue || !latestApiStatus || latestApiStatus.state === "stopping")) return false;
     setError(undefined);
@@ -851,9 +854,11 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
     const client = socket();
     const session = conversation.session;
     if (!client || !session || !conversation.attached) return false;
-    const operation = { conversation };
-    inFlightSend = operation;
+    const key = conversation.item.key;
+    const operation = Symbol();
+    inFlightSends.set(key, operation);
     setSending(true);
+    const showingConversation = () => current?.item.key === key && inFlightSends.get(key) === operation;
     const v = version();
     const matchedRetry = !forReview && !options?.clientId && pendingRetryMeta
       && pendingRetryMeta.conversationKey === conversation.item.key
@@ -878,7 +883,7 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
         && (value.type !== "agy_turn_start_result" || value.session === session) });
       if (reply.type !== "chat_send_result" && reply.type !== "codex_turn_start_result" && reply.type !== "agy_turn_start_result") return false;
       if (reply.status === "failed") {
-        if (current === conversation) {
+        if (showingConversation()) {
           setError(reply.error === "execution_route_changed" || reply.error === "execution_route_changing"
             ? t("会話の実行経路が変わりました。会話を開き直してください。", "The conversation execution route changed. Please reopen the conversation.")
             : reply.error || t("送信できませんでした。", "Could not send message."));
@@ -887,7 +892,7 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
       }
       return true;
     } catch (error) {
-      if (current === conversation) {
+      if (showingConversation()) {
         setError(t(
           `${message(error)} 送信結果を確認できません。会話の発言を確認してください。`,
           `${message(error)} Could not confirm delivery. Check the conversation messages.`,
@@ -895,8 +900,11 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
       }
       return false;
     } finally {
-      if (inFlightSend === operation) inFlightSend = undefined;
-      if (current === conversation) setSending(false);
+      if (inFlightSends.get(key) === operation) {
+        const visible = showingConversation();
+        inFlightSends.delete(key);
+        if (visible) setSending(false);
+      }
     }
   }
 
@@ -1002,7 +1010,7 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
       state: "rejected",
       message: t("会話が入力待ちになってからもう一度お試しください。", "Wait until the conversation is idle and try again."),
     });
-    const occupied = () => inFlightSend?.conversation === conversation || pendingApiConfig !== undefined || !!inFlightApiAction
+    const occupied = () => inFlightSends.has(item.key) || pendingApiConfig !== undefined || !!inFlightApiAction
       || approvals().length > 0 || !!question() || cliProcessing === true
       || (item.api && conversation?.attached && (!apiStatusFresh() || !latestApiStatus
         || latestApiStatus.state !== "idle" || latestApiStatus.queued > 0));
@@ -1143,6 +1151,6 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
 
   return { rows, link, hasMore, loadingMore, preview, previewFresh, approvals, question, sending, answering, deciding, error, outcome, review, settings, workflow,
     apiStatus, apiStatusFresh, apiConfiguring, apiAction, apiPreparation, apiRestore, configureApi, runApiAction, rememberDemoApiConfig, seedDemoApiStatus,
-    switchApiRoute, switchingRoute, uploadAttachment, queueInitialMessage, clearPendingInitialMessages, clearCache,
+    switchApiRoute, switchingRoute, uploadAttachment, queueInitialMessage, resetEndpoint, clearCache,
     open, leave, receive, attach, disconnected, syncRuntime, older, send, decide, answer };
 }

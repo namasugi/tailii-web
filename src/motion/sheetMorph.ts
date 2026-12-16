@@ -40,7 +40,7 @@ function clamp(value: number, limit: number): number {
  * 開いた元の部品の位置から、シートの切り抜きと中身のずれを決める。
  * sheetAnchor はシートの見出しの、動かす前の位置。
  */
-export function morphGeometry(sheet: Box, origin: MorphOrigin, sheetAnchor?: Box): MorphGeometry {
+export function morphGeometry(sheet: Box, origin: MorphOrigin, sheetAnchor?: Box, inPane = false): MorphGeometry {
   const width = sheet.right - sheet.left;
   const height = sheet.bottom - sheet.top;
   // 元の部品がシートの外にあるときは、近い辺から開く。
@@ -54,7 +54,9 @@ export function morphGeometry(sheet: Box, origin: MorphOrigin, sheetAnchor?: Box
       inset, anchored: true, shiftX: 0,
       // 行の高さが違っても文字が重なるよう、縦は中心で合わせる。
       shiftY: (origin.anchor.top + origin.anchor.bottom - sheetAnchor.top - sheetAnchor.bottom) / 2,
-      anchorX: origin.anchor.left - sheetAnchor.left,
+      // 2 列では一覧に元の題を残し、右列の題を境界から同じ高さで出す。
+      anchorX: inPane && (origin.rect.right <= sheet.left || origin.rect.left >= sheet.right)
+        ? 0 : origin.anchor.left - sheetAnchor.left,
     };
   }
   const originX = (origin.rect.left + origin.rect.right) / 2;
@@ -135,7 +137,8 @@ export function playSheetMorph(parts: SheetParts, origin: MorphOrigin | undefine
   const sheet = dialog.getBoundingClientRect();
   if (sheet.width <= 0 || sheet.height <= 0) return;
   const anchorElement = header.querySelector<HTMLElement>("[data-morph-anchor]") ?? undefined;
-  const geometry = morphGeometry(sheet, origin, origin.anchor ? anchorElement?.getBoundingClientRect() : undefined);
+  const inPane = dialog.hasAttribute("data-in-pane");
+  const geometry = morphGeometry(sheet, origin, origin.anchor ? anchorElement?.getBoundingClientRect() : undefined, inPane);
   const entering = direction === "enter";
   const curve: SpringCurve = springCurve(entering ? "open" : "close");
   const timing: KeyframeAnimationOptions = { duration: curve.duration, easing: curve.easing, fill: entering ? "none" : "forwards" };
@@ -165,7 +168,7 @@ export function playSheetMorph(parts: SheetParts, origin: MorphOrigin | undefine
       delay: entering ? Math.round(curve.duration * .08) : 0,
     }));
   }
-  const ghost = mountGhost(dialog, sheet, origin);
+  const ghost = inPane ? undefined : mountGhost(dialog, sheet, origin);
   if (ghost) {
     // 写しは見出しと一緒に動き、シートの中身と入れ替わる。
     const swap = Math.round(curve.duration * .4);

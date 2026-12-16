@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createMediaStreamRegistry, mediaMimeForPath, parseByteRange } from "../server/mediaStreamRelay";
+import type { MessageOf } from "../src/protocol/messages";
+import type { WsClient } from "../src/protocol/wsClient";
 import { createMediaPlayerStore, formatMediaTime } from "../src/stores/mediaPlayerStore";
 
 const tempDirs: string[] = [];
@@ -114,5 +116,38 @@ describe("mediaStreamRelay & mediaPlayerStore", () => {
     expect(store.mode()).toBe("expanded");
     store.close();
     expect(store.mode()).toBe("closed");
+  });
+
+  it("メディアを同じファイルから開き直しても前の一覧応答は採用しない", async () => {
+    let resolveDirectory!: (reply: MessageOf<"file_list_response">) => void;
+    const directory = new Promise<MessageOf<"file_list_response">>(resolve => {
+      resolveDirectory = resolve;
+    });
+    const client = {
+      makeId: () => "request",
+      request: (message: { type: string }) => message.type === "file_list_request"
+        ? directory
+        : Promise.resolve({ type: "web_media_token_response", url: "/media/example" }),
+    } as unknown as WsClient;
+    const store = createMediaPlayerStore(() => client, () => 2, () => false, () => "");
+    const path = "/media/current.mp4";
+    store.open(path);
+    store.close();
+
+    const playlist = [
+      { path, name: "current.mp4", kind: "video" as const },
+      { path: "/media/selected.mp3", name: "selected.mp3", kind: "audio" as const },
+    ];
+    store.open(path, playlist);
+    resolveDirectory({
+      type: "file_list_response", v: 2, id: "request", path: "/media",
+      entries: [
+        { name: "current.mp4", kind: "file", size: 0, mtimeMs: 0 },
+        { name: "from-old-request.mp3", kind: "file", size: 0, mtimeMs: 0 },
+      ],
+    });
+    await directory;
+    expect(store.playlist()).toEqual(playlist);
+    store.close();
   });
 });

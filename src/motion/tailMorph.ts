@@ -132,6 +132,13 @@ function mountFront(sheet: DOMRectReadOnly): HTMLCanvasElement | undefined {
   return canvas;
 }
 
+function frontBounds(dialog: HTMLElement, sheet: DOMRectReadOnly): DOMRectReadOnly {
+  // 2 列では手前の尻尾を両方の列に描く。会話の切り抜きは右列のまま。
+  return dialog.hasAttribute("data-in-pane")
+    ? dialog.closest(".app-shell")?.getBoundingClientRect() ?? sheet
+    : sheet;
+}
+
 export function playTailMorph(parts: SheetParts, tail: TailOrigin, direction: "enter" | "exit"): SheetMorph | undefined {
   if (!motionAllowed() || typeof parts.dialog.animate !== "function" || !tail.has()) return;
   if (typeof HTMLElement === "undefined" || typeof HTMLElement.prototype.showPopover !== "function") return;
@@ -145,6 +152,8 @@ function enterFromTail(dialog: HTMLElement, tail: TailOrigin): SheetMorph {
   let reversing = false;
   let release!: () => void;
   const done = new Promise<void>((resolve) => { release = resolve; });
+  let releaseFront!: () => void;
+  const frontDone = new Promise<void>((resolve) => { releaseFront = resolve; });
   // ためのあいだは会話の画面を見せない。押した返事は、舞台の尻尾が返す。
   dialog.style.clipPath = hidden;
 
@@ -158,13 +167,14 @@ function enterFromTail(dialog: HTMLElement, tail: TailOrigin): SheetMorph {
   const removeFront = () => {
     front?.remove();
     front = undefined;
+    releaseFront();
   };
 
   const launch = () => {
     timer = undefined;
     const sheet = dialog.getBoundingClientRect();
     const plan = sheet.width > 0 ? tail.plan(frameCount, orbitWind) : undefined;
-    front = plan && mountFront(sheet);
+    front = plan && mountFront(frontBounds(dialog, sheet));
     if (!plan || !front || !tail.swing({ direction: 1, wind: orbitWind, duration: spinMs, canvas: front, onEnd: removeFront })) {
       // 尻尾が見えなくなっていたら、そのまま開いた姿にする。
       removeFront();
@@ -174,7 +184,7 @@ function enterFromTail(dialog: HTMLElement, tail: TailOrigin): SheetMorph {
     }
     dialog.style.removeProperty("clip-path");
     lead = dialog.animate(keyframes(sweepFrames(plan.outlines, plan.swing, sheet, plan.front), sheet, false), { duration: spinMs, fill: "none" });
-    lead.finished.then(() => { if (!reversing) settle(); }, () => { if (!reversing) settle(); });
+    void Promise.allSettled([lead.finished, frontDone]).then(() => { if (!reversing) settle(); });
   };
   let timer: number | undefined = window.setTimeout(launch, tailBraceMs);
 
@@ -210,7 +220,7 @@ function enterFromTail(dialog: HTMLElement, tail: TailOrigin): SheetMorph {
         lead.effect?.updateTiming({ fill: "both" });
         lead.reverse();
       } catch { /* すでに終わっている */ }
-      const closed = new Promise<void>((resolve) => { lead!.finished.then(() => resolve(), () => resolve()); });
+      const closed = Promise.allSettled([lead.finished, frontDone]).then(() => {});
       return { closed, duration: remaining };
     },
   };
@@ -220,11 +230,14 @@ function exitToTail(dialog: HTMLElement, tail: TailOrigin): SheetMorph | undefin
   const sheet = dialog.getBoundingClientRect();
   const plan = sheet.width > 0 ? tail.plan(frameCount, 0) : undefined;
   if (!plan) return;
-  let front = mountFront(sheet);
+  let front = mountFront(frontBounds(dialog, sheet));
   if (!front) return;
+  let releaseFront!: () => void;
+  const frontDone = new Promise<void>((resolve) => { releaseFront = resolve; });
   const removeFront = () => {
     front?.remove();
     front = undefined;
+    releaseFront();
   };
   // 逆回りで一周して画面を戻す。帰ってきた尻尾は、舞台が行き過ぎて揺れて収める。
   if (!tail.swing({ direction: -1, wind: 0, duration: returnMs, canvas: front, onEnd: removeFront })) {
@@ -240,7 +253,8 @@ function exitToTail(dialog: HTMLElement, tail: TailOrigin): SheetMorph | undefin
     settled = true;
     release();
   };
-  lead.finished.then(settle, settle);
+  // 切り抜きと前景の絵が両方終わるまでは、切り替え時に後始末できるようにする。
+  void Promise.allSettled([lead.finished, frontDone]).then(settle);
   return {
     done,
     kind: "tail",

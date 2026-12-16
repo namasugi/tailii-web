@@ -7,6 +7,8 @@ import { registerTopLayerDialog, topSheetElement, unregisterTopLayerDialog } fro
 import { UiIcon, WaveMeter } from "./UiIcon";
 import "./mediaPlayer.css";
 
+export { createMediaPlayerStore } from "../stores/mediaPlayerStore";
+
 export interface MediaPlayerOverlayProps {
   store: MediaPlayerStore;
   onTuck: () => void;

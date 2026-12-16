@@ -227,11 +227,22 @@ export function SessionListSection(props: SessionListSectionProps) {
     return value === props.bodySearch.query ? value : "";
   });
   const bodyRows = createMemo(() => activeBodyQuery() ? props.bodySearch.items : []);
-  const listRows = createMemo(() => [
-    ...props.filteredItems,
-    ...(activeBodyQuery() ? ["body" as const] : []),
-    ...bodyRows(),
-  ]);
+  const listItems = createMemo(() => {
+    // 仮想一覧の行は会話の最新データの差し替えで作り直さない。
+    const items = new Map<string, SessionListItem | undefined>();
+    for (const item of props.filteredItems) items.set(`title:${item.key}`, item);
+    if (activeBodyQuery()) {
+      items.set("body", undefined);
+      const occurrences = new Map<string, number>();
+      for (const item of bodyRows()) {
+        const occurrence = occurrences.get(item.key) ?? 0;
+        items.set(`match:${occurrence}:${item.key}`, item);
+        occurrences.set(item.key, occurrence + 1);
+      }
+    }
+    return items;
+  });
+  const listRows = createMemo(() => [...listItems().keys()]);
 
   createEffect(
     activeBodyQuery,
@@ -245,7 +256,7 @@ export function SessionListSection(props: SessionListSectionProps) {
   // 並びが変わったら、行を前の位置から今の位置へ動かす。消して出し直さない。
   let previousRowKeys: string[] = [];
   createEffect(
-    () => listRows().map(row => row === "body" ? "" : row.key),
+    () => listRows().map(row => listItems().get(row)?.key ?? ""),
     (keys) => {
       const before = previousRowKeys;
       previousRowKeys = keys;
@@ -743,12 +754,13 @@ export function SessionListSection(props: SessionListSectionProps) {
                   <Show when={props.bodySearch.message}><p>{props.bodySearch.message}</p></Show>
                   <Show when={!props.bodySearch.loading && !props.bodySearch.message && !bodyRows().length}><p>{t("本文に一致する会話はありません", "No matching messages found")}</p></Show>
                 </div>
-              ) : (
+              ) : <Show when={listItems().get(row)}>{(item) => (
                 <SessionRow
-                  item={row}
-                  swiped={swipedKey() === row.key}
-                  onSwipeOpen={() => setSwipedKey(row.key)}
-                  onSwipeClose={() => { if (swipedKey() === row.key) setSwipedKey(undefined); }}
+                  item={item()}
+                  current={props.openSessionKey === item().key}
+                  swiped={swipedKey() === item().key}
+                  onSwipeOpen={() => setSwipedKey(item().key)}
+                  onSwipeClose={() => { if (swipedKey() === item().key) setSwipedKey(undefined); }}
                   onOpen={(item) => {
                     if (swipedKey()) {
                       setSwipedKey(undefined);
@@ -763,9 +775,9 @@ export function SessionListSection(props: SessionListSectionProps) {
                   }}
                   onClearCache={props.onClearCache ? triggerClearCache : undefined}
                   onKillSession={props.onKillSession ? requestKillSession : undefined}
-                  onDeleteSession={props.onDeleteSession && canDeleteSession(row) ? requestDeleteSession : undefined}
+                  onDeleteSession={props.onDeleteSession && canDeleteSession(item()) ? requestDeleteSession : undefined}
                 />
-              )}
+              )}</Show>}
             </VList>
           </div>
         </Show>
@@ -1025,6 +1037,7 @@ export function sessionSpine(item: SessionListItem) {
 
 function SessionRow(props: {
   item: SessionListItem;
+  current: boolean;
   swiped: boolean;
   onSwipeOpen: () => void;
   onSwipeClose: () => void;
@@ -1192,6 +1205,7 @@ function SessionRow(props: {
       <div
         class="session-row"
         data-session-key={props.item.key}
+        data-current={props.current ? "" : undefined}
         data-state={sessionSpine(props.item)}
         style={currentOffset() !== 0 ? { transform: `translate3d(${currentOffset()}px, 0, 0)` } : undefined}
         onPointerDown={onPointerDown}
@@ -1203,7 +1217,8 @@ function SessionRow(props: {
           finishPointer(e, true);
         }}
       >
-        <button class="session-open" aria-description={status()} onClick={(event) => {
+        <button class="session-open" aria-description={status()} aria-current={props.current ? "true" : undefined}
+          aria-controls={props.current ? "session-detail-pane" : undefined} onClick={(event) => {
           if (suppressClick && event.detail !== 0) {
             suppressClick = false;
             return;

@@ -1,5 +1,5 @@
-import { createEffect, createMemo, createSignal, lazy, Loading, onCleanup } from "solid-js";
-import { For, Show } from "@solidjs/web";
+import { createEffect, createMemo, createSignal, lazy, Loading, onCleanup, onSettled } from "solid-js";
+import { For, Show, type JSX } from "@solidjs/web";
 import type { SfxId } from "../audio/catalog";
 import { apiAgentError, configFromApiAgentStatus, initialApiAgentConfig } from "../domain/apiAgent";
 import {
@@ -9,6 +9,7 @@ import {
 } from "../domain/chatAttachments";
 import type { ChatReviewReceipt, ChatRow } from "../domain/chatTimeline";
 import { filterFolderName } from "../domain/filterTabs";
+import { basenameFromPath, classifyFileName, decodeBase64ImageUrl } from "../domain/hostFiles";
 import { stripTerminalControls } from "../domain/panePreview";
 import { reviewReasonLabel } from "../domain/reviewCards";
 import type { SessionListItem } from "../domain/sessionFilters";
@@ -19,8 +20,7 @@ import { validApiAgentConfig, type ApiAgentConfig } from "../protocol/apiAgentWi
 import { isHandoffConversationId } from "../protocol/apiAgentHandoff";
 import type { AppStore } from "../stores/appStore";
 import type { AudioNotifyEvent } from "../stores/audioStore";
-import { classifyFileName } from "../stores/fileBrowserStore";
-import { basenameFromPath, decodeBase64ImageUrl, type ImageGalleryItem } from "../stores/imagePreviewStore";
+import type { ImageGalleryItem } from "../stores/imagePreviewStore";
 import { ApiAgentConfigFields } from "./ApiAgentConfigFields";
 import { ApiIcon } from "./ApiIcon";
 import { MarkdownContent } from "./MarkdownContent";
@@ -29,7 +29,7 @@ import { SessionAgentMark, agentLabel, sessionSpine, sessionStatus } from "./Ses
 import { recoveryLabels, sessionRecoveryText } from "./sessionRecovery";
 import { ApiAgentSessionSettings, SessionSettings } from "./SessionSettings";
 import { createSessionLiveDisplay, SessionLiveView } from "./SessionLiveView";
-import { isTopSheet, Sheet } from "./Sheet";
+import { isSheetInteractive, Sheet } from "./Sheet";
 import { UiIcon } from "./UiIcon";
 import { WorkflowProgressBar } from "./WorkflowProgressBar";
 import { WorkflowProgressSheet } from "./WorkflowProgressSheet";
@@ -41,10 +41,13 @@ const ApiAgentHandoff = lazy(() => import("./ApiAgentHandoff"), { export: "ApiAg
 export interface SessionDetailSheetProps {
   item: SessionListItem;
   store: AppStore;
+  inPane: () => boolean;
   pending?: { kind: "approval" | "question"; summary: string; tool?: string };
   onAudioSfx?: (id: SfxId) => void;
   onAudioEvent?: (event: AudioNotifyEvent) => void;
   onClose: () => void;
+  onOpenOverlay?: () => void;
+  previewAlert?: JSX.Element;
   onOpenDirectApi?: (draft: string, opener: HTMLElement) => void;
   onOpenImages?: (items: ImageGalleryItem[], index: number, tabId?: string) => void;
   onOpenFile?: (path: string, line?: number) => void;
@@ -78,10 +81,15 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
   let attachWrap: HTMLDivElement | undefined;
   let photoInput!: HTMLInputElement;
   let fileInput!: HTMLInputElement;
-  let tape!: HTMLOListElement;
+  let tape!: HTMLDivElement;
+  let tapeRows!: HTMLOListElement;
   let reviewActions!: HTMLDivElement;
   let receiptsAtOpen = 0;
   let follow = true;
+  let readingAnchor: { row: HTMLElement; offset: number } | undefined;
+  let tapeWidth = 0;
+  let tapeHeight = 0;
+  let restoredScrollTop: number | undefined;
   let paging = false;
   let submitting = false;
   let restoredToken = 0;
@@ -173,6 +181,42 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
     },
   );
 
+  function currentTapeAnchor(): typeof readingAnchor {
+    const top = tape.scrollTop;
+    // 読み込み後に消えることがある履歴ボタンを飛ばし、最初の可視行を探す。
+    let start = tapeRows.firstElementChild?.classList.contains("chat-older") ? 1 : 0;
+    let end = tapeRows.children.length;
+    while (start < end) {
+      const middle = Math.floor((start + end) / 2);
+      const row = tapeRows.children[middle] as HTMLElement;
+      if (row.offsetTop + row.offsetHeight <= top + 1) start = middle + 1;
+      else end = middle;
+    }
+    const row = tapeRows.children[start];
+    if (row instanceof HTMLElement) return { row, offset: row.offsetTop - top };
+  }
+
+  function rememberTapePosition(): void {
+    follow = tape.scrollHeight - tape.clientHeight - tape.scrollTop < 48;
+    readingAnchor = follow ? undefined : currentTapeAnchor();
+  }
+
+  function restoreTapePosition(): void {
+    if (follow) tape.scrollTop = tape.scrollHeight;
+    else if (readingAnchor?.row.parentElement === tapeRows) {
+      tape.scrollTop = readingAnchor.row.offsetTop - readingAnchor.offset;
+    }
+    restoredScrollTop = tape.scrollTop;
+  }
+
+  function onTapeScroll(): void {
+    // リサイズに伴うブラウザーの補正で、利用者が選んでいた位置を上書きしない。
+    if (paging || tape.clientWidth !== tapeWidth || tape.clientHeight !== tapeHeight
+      || tape.scrollTop === restoredScrollTop) return;
+    restoredScrollTop = undefined;
+    rememberTapePosition();
+  }
+
   let scrollRaf: number | undefined;
   createEffect(() => chat.rows(), () => {
     if (!follow || paging || scrollRaf !== undefined) return;
@@ -180,6 +224,22 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
       scrollRaf = undefined;
       if (follow && !paging && tape?.isConnected) tape.scrollTop = tape.scrollHeight;
     });
+  });
+  onSettled(() => {
+    tapeWidth = tape.clientWidth;
+    tapeHeight = tape.clientHeight;
+    const resize = new ResizeObserver(() => {
+      const width = tape.clientWidth;
+      const height = tape.clientHeight;
+      if (!width || !height) return;
+      tapeWidth = width;
+      tapeHeight = height;
+      if (!paging) restoreTapePosition();
+    });
+    resize.observe(tape);
+    // 画面外の行が実際に描かれると、枠が同じ大きさでもログ全体の高さが変わる。
+    resize.observe(tapeRows);
+    return () => resize.disconnect();
   });
 
   createEffect(() => chat.apiRestore(), restored => {
@@ -199,11 +259,19 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
   async function loadOlder(): Promise<void> {
     if (!tape || paging) return;
     paging = true;
-    const position = tape.scrollHeight - tape.scrollTop;
+    const anchor = currentTapeAnchor();
     await chat.older();
     requestAnimationFrame(() => {
-      if (tape.isConnected) tape.scrollTop = tape.scrollHeight - position;
       paging = false;
+      if (!tape.isConnected) return;
+      if (anchor?.row.parentElement === tapeRows && tape.scrollHeight > tape.clientHeight) {
+        follow = false;
+        readingAnchor = anchor;
+        restoreTapePosition();
+      } else {
+        restoredScrollTop = undefined;
+        rememberTapePosition();
+      }
     });
   }
 
@@ -412,10 +480,20 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
   }
 
   function openReview(): void {
+    props.onOpenOverlay?.();
     props.onAudioSfx?.("sheetOpen");
     receiptsAtOpen = chat.rows().filter(row => row.kind === "review").length;
     setShowReview(true);
     void chat.review.open();
+  }
+
+  function openControls(): void {
+    props.onOpenOverlay?.();
+    props.onAudioSfx?.("sheetOpen");
+    setConfirmKill(false);
+    setConfirmDelete(false);
+    setControlError(undefined);
+    setShowControls(true);
   }
 
   function closeReview(): void {
@@ -427,7 +505,7 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
         follow = true;
         tape.scrollTop = tape.scrollHeight;
       }
-      if (reviewActions?.isConnected && isTopSheet(reviewActions.closest("dialog"))) {
+      if (reviewActions?.isConnected && isSheetInteractive(reviewActions.closest("dialog"))) {
         reviewActions.querySelector<HTMLElement>(".chat-review-entry, .chat-review-request")?.focus({ preventScroll: true });
       }
     });
@@ -440,6 +518,7 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
       class={`session-detail chat-sheet state-${sessionSpine(props.item)}${awaitingUser() ? " chat-awaiting-user" : ""}`}
       title={props.item.title}
       onClose={props.onClose}
+      inPane={props.inPane}
       swipeToDismiss
       skipHistory
       origin={sessionOrigin}
@@ -451,13 +530,7 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
             class="chat-topbar-identity"
             aria-haspopup="dialog"
             aria-label={t(`${props.item.title}、会話メニューを開く`, `${props.item.title}, open session menu`)}
-            onClick={() => {
-              props.onAudioSfx?.("sheetOpen");
-              setConfirmKill(false);
-              setConfirmDelete(false);
-              setControlError(undefined);
-              setShowControls(true);
-            }}
+            onClick={openControls}
           >
             <h2 class="chat-topbar-title" data-morph-anchor="">{props.item.title}</h2>
             <span class="chat-topbar-meta" data-morph-fade="">
@@ -483,20 +556,14 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
               data-indicator={controlsIndicator()}
               aria-label={t("会話ツール・設定", "Session tools & settings")}
               title={t("会話ツール・設定", "Session tools & settings")}
-              onClick={() => {
-                props.onAudioSfx?.("sheetOpen");
-                setConfirmKill(false);
-                setConfirmDelete(false);
-                setControlError(undefined);
-                setShowControls(true);
-              }}>
+              onClick={openControls}>
               <ApiIcon name="adjustments-horizontal" size={20} />
               <Show when={controlsIndicator()}>
                 {tone => <span class="chat-controls-dot" data-tone={tone()} aria-hidden="true" />}
               </Show>
             </button>
             <button type="button" class="icon-button" aria-label={t("閉じる", "Close")} title={t("閉じる", "Close")}
-              autofocus onClick={() => dismiss()}>
+              autofocus={!props.inPane()} onClick={() => dismiss()}>
               <ApiIcon name="x" size={19} />
             </button>
           </div>
@@ -506,122 +573,123 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
       <WorkflowProgressBar
         workflow={chat.workflow}
         onOpen={() => {
+          props.onOpenOverlay?.();
           props.onAudioSfx?.("sheetOpen");
           setShowWorkflow(true);
         }}
       />
-      <ol class="chat-tape" ref={tape} aria-label={t("会話ログ", "Conversation log")} onScroll={() => {
-        follow = tape.scrollHeight - tape.clientHeight - tape.scrollTop < 48;
-      }}>
-        <Show when={chat.hasMore()}>
-          <li class="chat-older">
-            <button class="action-button" type="button" disabled={chat.loadingMore() || !connected()}
-              aria-label={historyLabel()} title={chat.loadingMore() ? t("読み込み中…", "Loading…") : historyLabel()}
-              data-busy={chat.loadingMore() ? "" : undefined}
-              onClick={() => void loadOlder()}>
-              <span class="chat-icon chat-history-icon" aria-hidden="true" />
-              <span aria-hidden="true">{t("履歴", "History")}</span>
-            </button>
-            <span class="visually-hidden" role="status">{chat.loadingMore() ? t("履歴を読み込み中…", "Loading history…") : ""}</span>
-          </li>
-        </Show>
-        <Show when={chat.rows().length === 0}>
-          <li class="chat-empty">
-            {chat.link() === "connecting" ? t("会話を読み込んでいます…", "Loading conversation…")
-              : chat.link() === "ready" ? t("発言はまだありません。", "No messages yet.")
-                : props.item.peerLive ? t("別の場所で開いている会話です。", "This session is open elsewhere.")
-                  : props.item.lastMessage ? `${t("最後の発言", "Last message")} · ${props.item.lastMessage}` : t("会話の記録を表示できません。", "Unable to display conversation history.")}
-          </li>
-        </Show>
-        <For each={chat.rows()} keyed={row => `${row.kind}:${row.id}`}>{row => {
-          const cur = row();
-          if (cur.kind === "tool") {
-            return (
-              <li class="chat-tool"><details><summary>
-                <span>{row().kind === "tool" ? (row() as Extract<typeof cur, { kind: "tool" }>).tool.label : ""}</span>
-                <Show when={(row() as Extract<typeof cur, { kind: "tool" }>).tool.addedLines || (row() as Extract<typeof cur, { kind: "tool" }>).tool.removedLines}>
-                  <span class="mono chat-tool-diff-stat">
-                    {(row() as Extract<typeof cur, { kind: "tool" }>).tool.addedLines ? ` +${(row() as Extract<typeof cur, { kind: "tool" }>).tool.addedLines}` : ""}
-                    {(row() as Extract<typeof cur, { kind: "tool" }>).tool.removedLines ? ` −${(row() as Extract<typeof cur, { kind: "tool" }>).tool.removedLines}` : ""}
-                  </span>
-                </Show>
-              </summary>
-                <Show when={(row() as Extract<typeof cur, { kind: "tool" }>).tool.file}>
-                  {file => (
-                    <button type="button" class="chat-inline-link mono" onClick={() => openHostTargetPath(file())}>
-                      {file()}
-                    </button>
-                  )}
-                </Show>
-                <Show when={(row() as Extract<typeof cur, { kind: "tool" }>).tool.url}>
-                  {url => (
-                    <button type="button" class="chat-inline-link mono" onClick={() => props.onOpenWebPreview?.(url(), "url")}>
-                      {url()}
-                    </button>
-                  )}
-                </Show>
-                <Show when={(row() as Extract<typeof cur, { kind: "tool" }>).tool.files?.length}>
-                  <div class="chat-delivered-files">
-                    <For each={(row() as Extract<typeof cur, { kind: "tool" }>).tool.files}>{delivered => (
-                      <button type="button" class="action-button chat-tool-pill" onClick={() => openHostTargetPath(delivered)}>
-                        <ApiIcon name={classifyFileName(delivered) === "video" || classifyFileName(delivered) === "audio" ? "player-play" : "file-text"} size={14} />
-                        <span>{basenameFromPath(delivered)}</span>
-                      </button>
-                    )}</For>
-                  </div>
-                </Show>
-                <Show when={(row() as Extract<typeof cur, { kind: "tool" }>).tool.description}><p>{(row() as Extract<typeof cur, { kind: "tool" }>).tool.description}</p></Show>
-                <Show when={(row() as Extract<typeof cur, { kind: "tool" }>).tool.command}><pre>{(row() as Extract<typeof cur, { kind: "tool" }>).tool.command}</pre></Show>
-                <Show when={(row() as Extract<typeof cur, { kind: "tool" }>).tool.diff}>
-                  {diff => (
-                    <div class="chat-tool-diff">
-                      <Show when={diff().oldString}><pre class="chat-delete">{diff().oldString}</pre></Show>
-                      <Show when={diff().newString}><pre class="chat-add">{diff().newString}</pre></Show>
-                    </div>
-                  )}
-                </Show>
-              </details></li>
-            );
-          }
-          if (cur.kind === "image") {
-            const img = () => (row() as Extract<typeof cur, { kind: "image" }>).image;
-            return (
-              <ChatInlineImageRow
-                image={img()}
-                onOpen={() => {
-                  const all = chat.rows().flatMap(entry => entry.kind === "image" ? [{
-                    id: entry.image.id,
-                    title: basenameFromPath(entry.image.path),
-                    imageId: entry.image.id,
-                    path: entry.image.path,
-                    mime: entry.image.mime,
-                    thumbnailUrl: decodeBase64ImageUrl(entry.image.thumbnail, entry.image.mime),
-                  }] : []);
-                  const idx = Math.max(0, all.findIndex(entry => entry.id === img().id));
-                  props.onOpenImages?.(all, idx, `chat:${props.item.key}`);
-                }}
-              />
-            );
-          }
-          if (cur.kind === "review") {
-            return <ReviewReceiptRow receipt={(row() as Extract<typeof cur, { kind: "review" }>).receipt} />;
-          }
-          const textRow = () => row() as Extract<typeof cur, { kind: "text" }>;
-          return (
-            <li class="chat-line" data-role={textRow().role}>
-              <span class={textRow().role === "system" ? "chat-speaker" : "visually-hidden"}>
-                {textRow().role === "user" ? t("あなた", "You") : textRow().role === "assistant" ? agentLabel(props.item.agent) : t("通知", "Notice")}
-              </span>
-              <MarkdownContent
-                text={textRow().text}
-                streaming={!textRow().eof}
-                streamingLabel={ready() && !props.item.recovery ? t("応答中", "Responding") : t("最後に受信した応答", "Last received response")}
-                onOpenUrl={props.onOpenWebPreview ? (url) => props.onOpenWebPreview?.(url, "url") : undefined}
-              />
+      <div class="chat-tape" ref={tape} onScroll={onTapeScroll}>
+        <ol class="chat-tape-rows" ref={tapeRows} aria-label={t("会話ログ", "Conversation log")}>
+          <Show when={chat.hasMore()}>
+            <li class="chat-older">
+              <button class="action-button" type="button" disabled={chat.loadingMore() || !connected()}
+                aria-label={historyLabel()} title={chat.loadingMore() ? t("読み込み中…", "Loading…") : historyLabel()}
+                data-busy={chat.loadingMore() ? "" : undefined}
+                onClick={() => void loadOlder()}>
+                <span class="chat-icon chat-history-icon" aria-hidden="true" />
+                <span aria-hidden="true">{t("履歴", "History")}</span>
+              </button>
+              <span class="visually-hidden" role="status">{chat.loadingMore() ? t("履歴を読み込み中…", "Loading history…") : ""}</span>
             </li>
-          );
-        }}</For>
-      </ol>
+          </Show>
+          <Show when={chat.rows().length === 0}>
+            <li class="chat-empty">
+              {chat.link() === "connecting" ? t("会話を読み込んでいます…", "Loading conversation…")
+                : chat.link() === "ready" ? t("発言はまだありません。", "No messages yet.")
+                  : props.item.peerLive ? t("別の場所で開いている会話です。", "This session is open elsewhere.")
+                    : props.item.lastMessage ? `${t("最後の発言", "Last message")} · ${props.item.lastMessage}` : t("会話の記録を表示できません。", "Unable to display conversation history.")}
+            </li>
+          </Show>
+          <For each={chat.rows()} keyed={row => `${row.kind}:${row.id}`}>{row => {
+            const cur = row();
+            if (cur.kind === "tool") {
+              return (
+                <li class="chat-tool"><details><summary>
+                  <span>{row().kind === "tool" ? (row() as Extract<typeof cur, { kind: "tool" }>).tool.label : ""}</span>
+                  <Show when={(row() as Extract<typeof cur, { kind: "tool" }>).tool.addedLines || (row() as Extract<typeof cur, { kind: "tool" }>).tool.removedLines}>
+                    <span class="mono chat-tool-diff-stat">
+                      {(row() as Extract<typeof cur, { kind: "tool" }>).tool.addedLines ? ` +${(row() as Extract<typeof cur, { kind: "tool" }>).tool.addedLines}` : ""}
+                      {(row() as Extract<typeof cur, { kind: "tool" }>).tool.removedLines ? ` −${(row() as Extract<typeof cur, { kind: "tool" }>).tool.removedLines}` : ""}
+                    </span>
+                  </Show>
+                </summary>
+                  <Show when={(row() as Extract<typeof cur, { kind: "tool" }>).tool.file}>
+                    {file => (
+                      <button type="button" class="chat-inline-link mono" onClick={() => openHostTargetPath(file())}>
+                        {file()}
+                      </button>
+                    )}
+                  </Show>
+                  <Show when={(row() as Extract<typeof cur, { kind: "tool" }>).tool.url}>
+                    {url => (
+                      <button type="button" class="chat-inline-link mono" onClick={() => props.onOpenWebPreview?.(url(), "url")}>
+                        {url()}
+                      </button>
+                    )}
+                  </Show>
+                  <Show when={(row() as Extract<typeof cur, { kind: "tool" }>).tool.files?.length}>
+                    <div class="chat-delivered-files">
+                      <For each={(row() as Extract<typeof cur, { kind: "tool" }>).tool.files}>{delivered => (
+                        <button type="button" class="action-button chat-tool-pill" onClick={() => openHostTargetPath(delivered)}>
+                          <ApiIcon name={classifyFileName(delivered) === "video" || classifyFileName(delivered) === "audio" ? "player-play" : "file-text"} size={14} />
+                          <span>{basenameFromPath(delivered)}</span>
+                        </button>
+                      )}</For>
+                    </div>
+                  </Show>
+                  <Show when={(row() as Extract<typeof cur, { kind: "tool" }>).tool.description}><p>{(row() as Extract<typeof cur, { kind: "tool" }>).tool.description}</p></Show>
+                  <Show when={(row() as Extract<typeof cur, { kind: "tool" }>).tool.command}><pre>{(row() as Extract<typeof cur, { kind: "tool" }>).tool.command}</pre></Show>
+                  <Show when={(row() as Extract<typeof cur, { kind: "tool" }>).tool.diff}>
+                    {diff => (
+                      <div class="chat-tool-diff">
+                        <Show when={diff().oldString}><pre class="chat-delete">{diff().oldString}</pre></Show>
+                        <Show when={diff().newString}><pre class="chat-add">{diff().newString}</pre></Show>
+                      </div>
+                    )}
+                  </Show>
+                </details></li>
+              );
+            }
+            if (cur.kind === "image") {
+              const img = () => (row() as Extract<typeof cur, { kind: "image" }>).image;
+              return (
+                <ChatInlineImageRow
+                  image={img()}
+                  onOpen={() => {
+                    const all = chat.rows().flatMap(entry => entry.kind === "image" ? [{
+                      id: entry.image.id,
+                      title: basenameFromPath(entry.image.path),
+                      imageId: entry.image.id,
+                      path: entry.image.path,
+                      mime: entry.image.mime,
+                      thumbnailUrl: decodeBase64ImageUrl(entry.image.thumbnail, entry.image.mime),
+                    }] : []);
+                    const idx = Math.max(0, all.findIndex(entry => entry.id === img().id));
+                    props.onOpenImages?.(all, idx, `chat:${props.item.key}`);
+                  }}
+                />
+              );
+            }
+            if (cur.kind === "review") {
+              return <ReviewReceiptRow receipt={(row() as Extract<typeof cur, { kind: "review" }>).receipt} />;
+            }
+            const textRow = () => row() as Extract<typeof cur, { kind: "text" }>;
+            return (
+              <li class="chat-line" data-role={textRow().role}>
+                <span class={textRow().role === "system" ? "chat-speaker" : "visually-hidden"}>
+                  {textRow().role === "user" ? t("あなた", "You") : textRow().role === "assistant" ? agentLabel(props.item.agent) : t("通知", "Notice")}
+                </span>
+                <MarkdownContent
+                  text={textRow().text}
+                  streaming={!textRow().eof}
+                  streamingLabel={ready() && !props.item.recovery ? t("応答中", "Responding") : t("最後に受信した応答", "Last received response")}
+                  onOpenUrl={props.onOpenWebPreview ? (url) => props.onOpenWebPreview?.(url, "url") : undefined}
+                />
+              </li>
+            );
+          }}</For>
+        </ol>
+      </div>
       <Show when={showsLivePanel()}>
         <SessionLiveView chat={chat} api={props.item.api} demo={props.store.demo()}
           terminalText={terminalText()} display={liveDisplay} />
@@ -652,6 +720,7 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
         </Show>
       </div>
       <div class="chat-footer">
+        {props.previewAlert}
         <Show when={chat.review.supported()}>
           <div class="chat-review" ref={reviewActions}>
             <Show when={chat.review.summary()?.state === "open" || chat.review.retryAvailable()} fallback={
@@ -817,7 +886,7 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
         setShowHandoff(false);
         requestAnimationFrame(() => {
           const target = handoffTrigger?.isConnected ? handoffTrigger : controlsTrigger;
-          if (target?.isConnected && isTopSheet(target.closest("dialog"))) target.focus({ preventScroll: true });
+          if (target?.isConnected && isSheetInteractive(target.closest("dialog"))) target.focus({ preventScroll: true });
         });
       }} />
     </Show>

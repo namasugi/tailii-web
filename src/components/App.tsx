@@ -1,6 +1,7 @@
-import { createEffect, createMemo, createSignal, lazy, Loading, onSettled } from "solid-js";
+import { createEffect, createMemo, createSignal, lazy, Loading, onCleanup, onSettled, untrack } from "solid-js";
 import { For, Match, Show, Switch } from "@solidjs/web";
 import { isNearLimit, usageCockpit } from "../domain/accountUsageDisplay";
+import { basenameFromPath } from "../domain/hostFiles";
 import { noticeCategories } from "../domain/notices";
 import type { SessionListItem } from "../domain/sessionFilters";
 import { syncDocumentLang, t } from "../i18n/locale";
@@ -8,16 +9,15 @@ import type { DirectApiProvider } from "../protocol/directApiWire";
 import type { AppStore } from "../stores/appStore";
 import { createAudioStore } from "../stores/audioStore";
 import { createDirectApiStore, type DirectApiSnapshot } from "../stores/directApiStore";
-import { createFileBrowserStore } from "../stores/fileBrowserStore";
-import { createGitDiffStore } from "../stores/gitDiffStore";
-import { basenameFromPath, createImagePreviewStore } from "../stores/imagePreviewStore";
-import { createMediaPlayerStore } from "../stores/mediaPlayerStore";
+import type { FileBrowserStore } from "../stores/fileBrowserStore";
+import type { ImageGalleryItem } from "../stores/imagePreviewStore";
+import type { MediaTrack } from "../stores/mediaPlayerStore";
 import { createMinimizeStore, type MinimizedKind } from "../stores/minimizeStore";
-import { createWebPreviewStore } from "../stores/webPreviewStore";
 import { ApiIcon } from "./ApiIcon";
 import { createConversationHistory } from "./conversationHistory";
 import { bindKeyboardDragDismiss } from "./keyboardDragDismiss";
 import { KyubiStageSlot, type KyubiStageProps } from "./KyubiStageSlot";
+import { createLazyPreview, createPreviewRequests } from "./lazyPreview";
 import type { MinimizedItemSummary } from "./MinimizedDock";
 import { bindSearchScroll } from "./searchScroll";
 import { SessionListSection } from "./SessionListSection";
@@ -26,15 +26,21 @@ import { isSheetBackgroundVisible, Sheet } from "./Sheet";
 import { SheetContext, type SheetReveal } from "./sheetContext";
 import { withViewTransition } from "./viewTransition";
 import { elementOrigin } from "../motion/origin";
+import { announceTailOpen } from "../motion/tailOrigin";
 import { Ticker } from "../motion/Ticker";
 
 const AccountUsageSheet = lazy(() => import("./AccountUsageSheet"), { export: "AccountUsageSheet" });
 const ConnectionSheet = lazy(() => import("./ConnectionSheet"), { export: "ConnectionSheet" });
 const DirectApiSheet = lazy(() => import("./DirectApiSheet"), { export: "DirectApiSheet" });
-const FileBrowserSheet = lazy(() => import("./FileBrowserSheet"), { export: "FileBrowserSheet" });
-const GitDiffSheet = lazy(() => import("./GitDiffSheet"), { export: "GitDiffSheet" });
-const ImagePreviewSheet = lazy(() => import("./ImagePreviewSheet"), { export: "ImagePreviewSheet" });
-const MediaPlayerOverlay = lazy(() => import("./MediaPlayerOverlay"), { export: "MediaPlayerOverlay" });
+const loadFileBrowser = () => import("./FileBrowserSheet");
+const loadGitDiff = () => import("./GitDiffSheet");
+const loadImagePreview = () => import("./ImagePreviewSheet");
+const loadMediaPlayer = () => import("./MediaPlayerOverlay");
+const loadWebPreview = () => import("./WebPreviewOverlay");
+const FileBrowserSheet = lazy(loadFileBrowser, { export: "FileBrowserSheet" });
+const GitDiffSheet = lazy(loadGitDiff, { export: "GitDiffSheet" });
+const ImagePreviewSheet = lazy(loadImagePreview, { export: "ImagePreviewSheet" });
+const MediaPlayerOverlay = lazy(loadMediaPlayer, { export: "MediaPlayerOverlay" });
 const MinimizedDock = lazy(() => import("./MinimizedDock"), { export: "MinimizedDock" });
 const NewSessionSheet = lazy(() => import("./NewSessionSheet"), { export: "NewSessionSheet" });
 const NoticePreferencesSheet = lazy(() => import("./NoticePreferencesSheet"), { export: "NoticePreferencesSheet" });
@@ -42,9 +48,11 @@ const NoticesSheet = lazy(() => import("./NoticesSheet"), { export: "NoticesShee
 const SessionDetailSheet = lazy(() => import("./SessionDetailSheet"), { export: "SessionDetailSheet" });
 const SettingsSheet = lazy(() => import("./SettingsSheet"), { export: "SettingsSheet" });
 const AuthSheet = lazy(() => import("./AuthSheet"), { export: "AuthSheet" });
-const WebPreviewOverlay = lazy(() => import("./WebPreviewOverlay"), { export: "WebPreviewOverlay" });
+const WebPreviewOverlay = lazy(loadWebPreview, { export: "WebPreviewOverlay" });
 
 type Plane = "usage" | "notices" | "settings" | "connection";
+type PreviewOrigin = "conversation" | "files";
+type PreviewScope = { origin: PreviewOrigin; isOpen: () => boolean };
 type DirectApiEntry = { opener: HTMLElement; draft: string; provider: DirectApiProvider; sourceTitle?: string; history?: boolean };
 
 function connectionLabel(status: ReturnType<AppStore["status"]>): string {
@@ -88,6 +96,8 @@ export function App(props: { store: AppStore }) {
   const [preferences, setPreferences] = createSignal(false);
   const [detailOpen, setDetailOpen] = createSignal(false);
   const [searchActive, setSearchActive] = createSignal(false);
+  const splitViewport = window.matchMedia("(min-width: 720px) and (min-height: 500px), (min-width: 720px) and (pointer: fine)");
+  const [split, setSplit] = createSignal(splitViewport.matches);
   const [directApiEntry, setDirectApiEntry] = createSignal<DirectApiEntry>();
   const [apiSnapshot, setApiSnapshot] = createSignal<DirectApiSnapshot>({ conversations: [], available: false, loading: true });
   const directApi = createDirectApiStore(setApiSnapshot);
@@ -103,16 +113,78 @@ export function App(props: { store: AppStore }) {
       return "";
     }
   };
-  const imagePreview = createImagePreviewStore(wsSocket, wireVersion, store.demo);
-  const fileBrowser = createFileBrowserStore(wsSocket, wireVersion, store.demo);
-  const gitDiff = createGitDiffStore(wsSocket, wireVersion, store.demo);
-  const mediaPlayer = createMediaPlayerStore(wsSocket, wireVersion, store.demo, resolveHttpBase);
-  const webPreview = createWebPreviewStore(wsSocket, wireVersion, store.demo, resolveHttpBase);
+  const imageTool = createLazyPreview(loadImagePreview, module => module.createImagePreviewStore(wsSocket, wireVersion, store.demo));
+  const fileTool = createLazyPreview(loadFileBrowser, module => module.createFileBrowserStore(wsSocket, wireVersion, store.demo));
+  const gitTool = createLazyPreview(loadGitDiff, module => module.createGitDiffStore(wsSocket, wireVersion, store.demo));
+  const mediaTool = createLazyPreview(loadMediaPlayer, module => module.createMediaPlayerStore(wsSocket, wireVersion, store.demo, resolveHttpBase));
+  const webTool = createLazyPreview(loadWebPreview, module => module.createWebPreviewStore(wsSocket, wireVersion, store.demo, resolveHttpBase));
+  const imagePreview = imageTool.current;
+  const fileBrowser = fileTool.current;
+  const gitDiff = gitTool.current;
+  const mediaPlayer = mediaTool.current;
+  const webPreview = webTool.current;
   const minimize = createMinimizeStore();
+  const previewEndpoint = () => store.demo() ? "demo" : store.wsUrl();
+  // 読み込み待ちに別の要求を出したり会話を離れたりしたら、古い要求は表示しない。
+  const {
+    failure: previewLoadFailure, dismissFailure: dismissPreviewLoadFailure,
+    invalidate: invalidatePreviewRequests, intent: previewIntent,
+  } = createPreviewRequests<PreviewOrigin>(previewEndpoint);
+  const restorePreview = (kind: MinimizedKind, restore?: () => void) => {
+    if (!restore) return;
+    invalidatePreviewRequests();
+    minimize.removeKind(kind);
+    restore();
+  };
+  const openImages = (scope: PreviewScope, items: ImageGalleryItem[], index: number, tabId?: string) => imageTool.open(
+    image => { minimize.removeKind("images"); image.openGallery(items, index, tabId); }, ...previewIntent(scope),
+  );
+  const openMedia = (scope: PreviewScope, path: string, playlist?: MediaTrack[]) => mediaTool.open(
+    media => { minimize.removeKind("media"); media.open(path, playlist); }, ...previewIntent(scope),
+  );
+  const openWeb = (scope: PreviewScope, target?: string, kind?: "url" | "html") => webTool.open(
+    web => {
+      minimize.removeKind("web");
+      if (target) web.open(target, kind);
+      else web.openServerPanel();
+    },
+    ...previewIntent(scope),
+  );
+  const conversationPreviewScope = (key: string): PreviewScope => ({
+    origin: "conversation",
+    isOpen: () => store.detail()?.key === key,
+  });
+  const filePreviewLocation = (file: FileBrowserStore | undefined) => {
+    if (!file?.presented()) return;
+    const tab = file.activeTab();
+    return JSON.stringify([tab?.id, tab?.currentPath, tab?.searchQuery, tab?.preview?.path]);
+  };
+  const filePreviewScope = (file: FileBrowserStore): PreviewScope => {
+    const location = filePreviewLocation(file);
+    return {
+      origin: "files",
+      isOpen: () => location !== undefined && filePreviewLocation(file) === location,
+    };
+  };
+  const currentFilePreviewLocation = createMemo(() => filePreviewLocation(fileBrowser()));
+  createEffect(currentFilePreviewLocation, invalidatePreviewRequests);
+  const resetGitDiff = () => gitTool.reset(git => git.close());
+  const resetPreviews = () => {
+    invalidatePreviewRequests();
+    imageTool.reset(image => image.closeAll());
+    fileTool.reset(file => file.closeAll());
+    resetGitDiff();
+    mediaTool.reset(media => media.close());
+    webTool.reset(web => web.closeAll());
+    minimize.clear();
+  };
+  onCleanup(resetPreviews);
   let insertPathToChat: ((path: string) => void) | undefined;
   const apiPending = createMemo(() => apiSnapshot().conversations.filter(thread => thread.turns.some(turn => turn.state === "running")).length);
   const apiWaiting = () => !store.demo() && !apiSnapshot().available;
   const detailHistory = createConversationHistory(window, () => {
+    invalidatePreviewRequests();
+    resetGitDiff();
     setDetailOpen(false);
     store.closeDetail();
     void audio.playSfx("sheetClose");
@@ -120,7 +192,7 @@ export function App(props: { store: AppStore }) {
   const [newSession, setNewSession] = createSignal<"closed" | "open" | "background">("closed");
   const [authOpen, setAuthOpen] = createSignal(false);
   const [pinCue, setPinCue] = createSignal<KyubiStageProps["pinCue"]>();
-  let shell!: HTMLElement;
+  let sidebar!: HTMLDivElement;
   let revealTails: SheetReveal | undefined;
   const sheetContext = {
     registerHistory: detailHistory.registerSheet,
@@ -146,6 +218,12 @@ export function App(props: { store: AppStore }) {
   const usageHot = () => isNearLimit(usagePeak() ?? 0);
   const connected = () => store.status() === "connected" || store.demo();
   onSettled(detailHistory.listen);
+  onSettled(() => {
+    const updateLayout = () => setSplit(splitViewport.matches);
+    splitViewport.addEventListener("change", updateLayout);
+    updateLayout();
+    return () => splitViewport.removeEventListener("change", updateLayout);
+  });
   onSettled(() => directApi.dispose);
   onSettled(() => () => audio.dispose());
   onSettled(() => {
@@ -172,7 +250,7 @@ export function App(props: { store: AppStore }) {
     return { endpoint: demo ? "demo" : store.wsUrl(), demo, v: store.hello()?.v ?? 1,
       client: !demo && status === "connected" ? store.newSessionSocket() : undefined };
   }, ({ endpoint, demo, client, v }) => directApi.configure(endpoint, demo, client, v));
-  createEffect(searchActive, (active) => active ? bindSearchScroll(shell) : undefined);
+  createEffect(searchActive, (active) => active ? bindSearchScroll(sidebar) : undefined);
   onSettled(() => {
     const root = document.documentElement;
     const fromPointer = () => root.setAttribute("data-tailii-pointer", "");
@@ -267,7 +345,7 @@ export function App(props: { store: AppStore }) {
   let connectionInitialized = false;
   let prevConnectionStatus: ReturnType<AppStore["status"]> | undefined;
 
-  createEffect(() => store.demo() ? "demo" : store.wsUrl(), () => {
+  createEffect(previewEndpoint, () => {
     pendingSeeded = false;
     seenPendingIds.clear();
     itemsSeeded = false;
@@ -279,12 +357,7 @@ export function App(props: { store: AppStore }) {
     setNewSession("closed");
     setDirectApiEntry(undefined);
     setSearchActive(false);
-    imagePreview.closeAll();
-    fileBrowser.closeAll();
-    gitDiff.close();
-    mediaPlayer.close();
-    webPreview.closeAll();
-    minimize.clear();
+    resetPreviews();
     detailHistory.close();
   });
   let wasDisconnected = false;
@@ -293,7 +366,7 @@ export function App(props: { store: AppStore }) {
       wasDisconnected = true;
     } else if (currentStatus === "connected" && wasDisconnected) {
       wasDisconnected = false;
-      webPreview.reconnectTunnels();
+      untrack(() => webPreview()?.reconnectTunnels());
     }
   });
   createEffect(
@@ -416,12 +489,17 @@ export function App(props: { store: AppStore }) {
     if (active instanceof HTMLInputElement && active.matches(".session-search input")) active.blur();
   };
   const open = (next: Plane, opener: HTMLElement) => {
+    invalidatePreviewRequests();
     blurSearch();
     setPreferences(false);
     if (next === "usage" && connected()) store.refreshUsage();
     if (next === "notices") store.openNotices();
     setPlane({ name: next, opener });
     void audio.playSfx("sheetOpen");
+  };
+  const openDirectApi = (entry: DirectApiEntry) => {
+    invalidatePreviewRequests();
+    setDirectApiEntry(entry);
   };
   const closePlane = () => {
     if (plane()?.name === "notices") store.closeNotices();
@@ -430,13 +508,24 @@ export function App(props: { store: AppStore }) {
   };
   const showDetail = (item: SessionListItem) => {
     blurSearch();
+    if (store.detail()?.key !== item.key) {
+      invalidatePreviewRequests();
+      resetGitDiff();
+    }
     store.openDetail(item);
     setDetailOpen(true);
   };
-  const openDetail = (item: SessionListItem) => {
+  const openDetail = (item: SessionListItem, source?: "tail") => {
+    if (detailOpen() && store.detail()?.key === item.key) {
+      blurSearch();
+      return;
+    }
     void audio.playSfx("tap");
     const key = item.key;
-    detailHistory.open(() => showDetail(item), () => {
+    detailHistory.open(() => {
+      if (source === "tail") announceTailOpen(key);
+      showDetail(item);
+    }, () => {
       const current = store.items().find(row => row.key === key)
         ?? store.bodySearch().items.find(row => row.key === key);
       if (!current || plane()) return false;
@@ -455,20 +544,26 @@ export function App(props: { store: AppStore }) {
   const openPreferences = (next: boolean) => {
     if (next !== preferences()) withViewTransition(() => setPreferences(next), () => noticesPane, next ? "forward" : "back");
   };
-  const operationAlert = () => (
-    <Show when={store.operationError()}>
+  const operationAlert = (message: () => string | undefined, onDismiss: () => void) => (
+    <Show when={message()}>
       {(error) => (
         <div class="app-alert operation-alert">
           <p class="error-message" role="alert">{error()}</p>
-          <button class="icon-button" aria-label={t("操作エラーを閉じる", "Dismiss error")} onClick={() => store.clearOperationError()}>×</button>
+          <button class="icon-button" aria-label={t("操作エラーを閉じる", "Dismiss error")} onClick={onDismiss}>×</button>
         </div>
       )}
     </Show>
   );
+  const previewAlert = (origin: PreviewOrigin) => operationAlert(
+    () => previewLoadFailure() === origin
+      ? t("プレビューを読み込めませんでした。ページを再読み込みしてからもう一度お試しください。", "Could not load the preview. Reload the page and try again.")
+      : undefined,
+    dismissPreviewLoadFailure,
+  );
 
   return (
-    <main ref={shell} class="app-shell" data-search-active={searchActive() ? "" : undefined}>
-      <div class="app-main">
+    <main class="app-shell" data-split={split() ? "" : undefined} data-search-active={searchActive() ? "" : undefined}>
+      <div class="app-main" ref={sidebar}>
         <header class="app-header" data-view="tail">
           <TailiiHeading waiting={brandWaiting()} />
           <div class="header-actions">
@@ -509,7 +604,7 @@ export function App(props: { store: AppStore }) {
             <button class="action-button" type="button" onClick={() => store.setDemo(true)}>{t("デモモードで試す", "Try Demo Mode")}</button>
           </div>
         </Show>
-        {operationAlert()}
+        {operationAlert(store.operationError, store.clearOperationError)}
         <div class="app-plane" id="app-plane" role="region" aria-label={t("会話", "Sessions")}>
           <KyubiStageSlot slots={tails()} total={store.items().length} pending={stagePending()}
             pinCue={pinCue()} voiceCue={audio.lastVoiceCue()} voiceAmplitude={audio.voiceAmplitude}
@@ -554,34 +649,73 @@ export function App(props: { store: AppStore }) {
             onRenameSession={store.renameSession}
           />
         </div>
-      </div>
-      <footer class="app-bottom-action direct-api-entry">
-        <button type="button" onClick={() => {
-          void audio.playSfx("sheetOpen");
-          setNewSession("open");
-        }}>{t("新しい会話", "New Session")}<span aria-hidden="true">＋</span></button>
-        <button type="button" class="direct-api-entry-button" aria-haspopup="dialog"
-          data-waiting={apiWaiting() ? "true" : undefined}
-          aria-label={apiWaiting()
-            ? t("直接 API、接続待ち", "Direct API, waiting for connection")
-            : apiPending()
-              ? t(`直接 API、${apiPending()}件処理中`, `Direct API, ${apiPending()} running`)
-              : undefined}
-          onClick={event => {
+        <footer class="app-bottom-action direct-api-entry">
+          <button type="button" onClick={() => {
+            invalidatePreviewRequests();
             void audio.playSfx("sheetOpen");
-            setDirectApiEntry({
-              opener: event.currentTarget, draft: "", provider: "claude", history: apiPending() > 0,
-            });
-          }}>
-          <ApiIcon name={apiWaiting() ? "plug-connected-x" : "bolt"} size={21} />
-          <span class="direct-api-entry-label">
-            {t("直接 API", "Direct API")}
-            <Show when={apiWaiting()}><small aria-hidden="true">{t("接続待ち", "Offline")}</small></Show>
-          </span>
-          <Show when={!apiWaiting() && apiPending()}>{count => <small aria-hidden="true">{count()}</small>}</Show>
-        </button>
-      </footer>
+            setNewSession("open");
+          }}>{t("新しい会話", "New Session")}<span aria-hidden="true">＋</span></button>
+          <button type="button" class="direct-api-entry-button" aria-haspopup="dialog"
+            data-waiting={apiWaiting() ? "true" : undefined}
+            aria-label={apiWaiting()
+              ? t("直接 API、接続待ち", "Direct API, waiting for connection")
+              : apiPending()
+                ? t(`直接 API、${apiPending()}件処理中`, `Direct API, ${apiPending()} running`)
+                : undefined}
+            onClick={event => {
+              void audio.playSfx("sheetOpen");
+              openDirectApi({
+                opener: event.currentTarget, draft: "", provider: "claude", history: apiPending() > 0,
+              });
+            }}>
+            <ApiIcon name={apiWaiting() ? "plug-connected-x" : "bolt"} size={21} />
+            <span class="direct-api-entry-label">
+              {t("直接 API", "Direct API")}
+              <Show when={apiWaiting()}><small aria-hidden="true">{t("接続待ち", "Offline")}</small></Show>
+            </span>
+            <Show when={!apiWaiting() && apiPending()}>{count => <small aria-hidden="true">{count()}</small>}</Show>
+          </button>
+        </footer>
+      </div>
       <SheetContext value={sheetContext}>
+        <div class="app-chat-pane" id="session-detail-pane">
+          <Loading fallback={null}>
+            <Show when={detailOpen() && store.detail()} fallback={
+              <div class="app-chat-empty">
+                <ApiIcon name="messages" size={28} />
+                <h2>{t("会話を選択", "Select a session")}</h2>
+              </div>
+            }>
+              {(item) => <Show when={item().key} keyed>{(key) => <SessionDetailSheet
+                item={item()}
+                inPane={split}
+                store={store}
+                pending={pendingFor(item())}
+                onAudioSfx={(id) => { void audio.playSfx(id); }}
+                onAudioEvent={(event) => { void audio.notifyEvent(event); }}
+                onClose={() => {
+                  if (store.detail()?.key === key) detailHistory.close();
+                }}
+                onOpenOverlay={invalidatePreviewRequests}
+                onOpenDirectApi={(draft, opener) => openDirectApi({ opener, draft,
+                  provider: item().agent === "codex" ? "openai" : "claude", sourceTitle: item().title })}
+                previewAlert={previewAlert("conversation")}
+                onOpenImages={(items, idx, tabId) => openImages(conversationPreviewScope(key), items, idx, tabId)}
+                onOpenFile={(path, line) => {
+                  const cwd = item().cwd;
+                  fileTool.open(file => {
+                    minimize.removeKind("files");
+                    file.open(cwd || "/", path === cwd ? { path } : { file: path, line });
+                  }, ...previewIntent(conversationPreviewScope(key)));
+                }}
+                onOpenDiff={(cwd) => gitTool.open(git => git.open(cwd), ...previewIntent(conversationPreviewScope(key)))}
+                onOpenMedia={(path) => openMedia(conversationPreviewScope(key), path)}
+                onOpenWebPreview={(target, kind) => openWeb(conversationPreviewScope(key), target, kind)}
+                insertPathRef={fn => { insertPathToChat = fn; }}
+              />}</Show>}
+            </Show>
+          </Loading>
+        </div>
         <Loading fallback={null}>
         <Show when={plane()} keyed>{(current) => (
           <Sheet title={paneLabel(current.name)} class="app-plane-sheet" onClose={closePlane} swipeToDismiss
@@ -594,7 +728,7 @@ export function App(props: { store: AppStore }) {
                 <span class="header-icon header-icon-back" aria-hidden="true" />{t("会話", "Sessions")}
               </button>
             </>}>
-            {operationAlert()}
+            {operationAlert(store.operationError, store.clearOperationError)}
             <Switch>
               <Match when={current.name === "connection"}>
                 <ConnectionSheet
@@ -683,74 +817,36 @@ export function App(props: { store: AppStore }) {
             </Switch>
           </Sheet>
         )}</Show>
-        <Show when={detailOpen() && store.detail()}>
-          {(item) => <SessionDetailSheet
-            item={item()}
-            store={store}
-            pending={pendingFor(item())}
-            onAudioSfx={(id) => { void audio.playSfx(id); }}
-            onAudioEvent={(event) => { void audio.notifyEvent(event); }}
-            onClose={detailHistory.close}
-            onOpenDirectApi={(draft, opener) => setDirectApiEntry({ opener, draft,
-              provider: item().agent === "codex" ? "openai" : "claude", sourceTitle: item().title })}
-            onOpenImages={(items, idx, tabId) => {
-              minimize.removeKind("images");
-              imagePreview.openGallery(items, idx, tabId);
-            }}
-            onOpenFile={(path, line) => {
-              minimize.removeKind("files");
-              fileBrowser.open(item().cwd || "/", path === item().cwd ? { path } : { file: path, line });
-            }}
-            onOpenDiff={(cwd) => gitDiff.open(cwd)}
-            onOpenMedia={(path) => {
-              minimize.removeKind("media");
-              mediaPlayer.open(path);
-            }}
-            onOpenWebPreview={(target, kind) => {
-              minimize.removeKind("web");
-              if (target) webPreview.open(target, kind);
-              else webPreview.openServerPanel();
-            }}
-            insertPathRef={fn => { insertPathToChat = fn; }}
-          />}
-        </Show>
-        <Show when={imagePreview.presented()}>
+        <Show when={imagePreview()?.presented() && imagePreview()} keyed>{image => (
           <ImagePreviewSheet
-            store={imagePreview}
+            store={image}
             onMinimize={() => {
-              imagePreview.minimize();
+              image.minimize();
               minimize.addKind("images");
             }}
           />
-        </Show>
-        <Show when={fileBrowser.presented()}>
+        )}</Show>
+        <Show when={fileBrowser()?.presented() && fileBrowser()} keyed>{file => (
           <FileBrowserSheet
-            store={fileBrowser}
+            store={file}
             onMinimize={() => {
-              fileBrowser.minimize();
+              invalidatePreviewRequests();
+              file.minimize();
               minimize.addKind("files");
             }}
-            onOpenImages={(items, idx, tabId) => {
-              minimize.removeKind("images");
-              imagePreview.openGallery(items, idx, tabId);
-            }}
-            onOpenMedia={(path, playlist) => {
-              minimize.removeKind("media");
-              mediaPlayer.open(path, playlist);
-            }}
-            onOpenHtml={(path) => {
-              minimize.removeKind("web");
-              webPreview.open(path, "html");
-            }}
+            previewAlert={previewAlert("files")}
+            onOpenImages={(items, idx, tabId) => openImages(filePreviewScope(file), items, idx, tabId)}
+            onOpenMedia={(path, playlist) => openMedia(filePreviewScope(file), path, playlist)}
+            onOpenHtml={(path) => openWeb(filePreviewScope(file), path, "html")}
             onInsertPath={detailOpen() ? (path => insertPathToChat?.(path)) : undefined}
           />
-        </Show>
-        <Show when={gitDiff.presented()}>
+        )}</Show>
+        <Show when={gitDiff()?.presented() && gitDiff()} keyed>{git => (
           <GitDiffSheet
-            store={gitDiff}
+            store={git}
             onAskCommit={detailOpen() ? (prompt => { void store.chat.send(prompt); }) : undefined}
           />
-        </Show>
+        )}</Show>
         <Show when={directApiEntry()} keyed>{entry => (
           <DirectApiSheet api={directApi} snapshot={apiSnapshot()} demo={store.demo()} opener={entry.opener}
             initialDraft={entry.draft} initialProvider={entry.provider} initialHistory={entry.history}
@@ -794,69 +890,78 @@ export function App(props: { store: AppStore }) {
         </Loading>
       </SheetContext>
       <Loading fallback={null}>
-        <Show when={webPreview.presented() || webPreview.previews().length > 0}>
-          <WebPreviewOverlay
-            store={webPreview}
-            projectCwd={store.detail()?.cwd}
-            onMinimize={() => {
-              webPreview.minimize();
-              if (webPreview.previews().length) minimize.addKind("web");
-            }}
-          />
-        </Show>
-        <Show when={mediaPlayer.mode() !== "closed"}>
+        <Show when={webPreview()} keyed>{web => (
+          <Show when={web.presented() || web.previews().length > 0}>
+            <WebPreviewOverlay
+              store={web}
+              projectCwd={store.detail()?.cwd}
+              onMinimize={() => {
+                web.minimize();
+                if (web.previews().length) minimize.addKind("web");
+              }}
+            />
+          </Show>
+        )}</Show>
+        <Show when={mediaPlayer()?.mode() !== "closed" && mediaPlayer()} keyed>{media => (
           <MediaPlayerOverlay
-            store={mediaPlayer}
+            store={media}
             onTuck={() => {
-              mediaPlayer.tuck();
+              media.tuck();
               minimize.addKind("media", "right");
             }}
           />
-        </Show>
+        )}</Show>
         <Show when={minimize.groups().length > 0}>
           <MinimizedDock
             store={minimize}
-            summaries={(): Record<MinimizedKind, MinimizedItemSummary> => ({
-              web: {
-                kind: "web",
-                badge: "WEB",
-                title: webPreview.selected()?.label ?? t("ブラウザ", "Browser"),
-                count: webPreview.previews().length,
-                phase: webPreview.selected()?.phase,
-                active: !webPreview.presented() && webPreview.previews().length > 0,
-                onRestore: () => { minimize.removeKind("web"); webPreview.restore(); },
-                onClose: () => webPreview.closeAll(),
-              },
-              files: {
-                kind: "files",
-                badge: "FILE",
-                title: basenameFromPath(fileBrowser.activeTab()?.preview?.path ?? fileBrowser.activeTab()?.currentPath),
-                count: fileBrowser.tabs().length,
-                active: !fileBrowser.presented() && fileBrowser.tabs().length > 0,
-                onRestore: () => { minimize.removeKind("files"); fileBrowser.restore(); },
-                onClose: () => fileBrowser.closeAll(),
-              },
-              images: {
-                kind: "images",
-                badge: "IMG",
-                title: imagePreview.activeItem()?.title ?? t("画像", "Image"),
-                count: imagePreview.tabs().length,
-                thumbnailUrl: imagePreview.stateFor(imagePreview.activeItem()).url ?? imagePreview.activeItem()?.thumbnailUrl,
-                active: !imagePreview.presented() && imagePreview.tabs().length > 0,
-                onRestore: () => { minimize.removeKind("images"); imagePreview.restore(); },
-                onClose: () => imagePreview.closeAll(),
-              },
-              media: {
-                kind: "media",
-                badge: mediaPlayer.currentTrack()?.kind === "audio" ? "AUD" : "VID",
-                title: mediaPlayer.currentTrack()?.name ?? t("プレイヤー", "Player"),
-                count: mediaPlayer.playlist().length,
-                playing: mediaPlayer.playing(),
-                active: mediaPlayer.mode() === "tucked" && !!mediaPlayer.currentTrack(),
-                onRestore: () => { minimize.removeKind("media"); mediaPlayer.expand(); },
-                onClose: () => mediaPlayer.close(),
-              },
-            })}
+            summaries={(): Record<MinimizedKind, MinimizedItemSummary> => {
+              const web = webPreview();
+              const file = fileBrowser();
+              const image = imagePreview();
+              const media = mediaPlayer();
+              const activeImage = image?.activeItem();
+              return {
+                web: {
+                  kind: "web",
+                  badge: "WEB",
+                  title: web?.selected()?.label ?? t("ブラウザ", "Browser"),
+                  count: web?.previews().length ?? 0,
+                  phase: web?.selected()?.phase,
+                  active: !!web && !web.presented() && web.previews().length > 0,
+                  onRestore: () => restorePreview("web", web?.restore),
+                  onClose: () => web?.closeAll(),
+                },
+                files: {
+                  kind: "files",
+                  badge: "FILE",
+                  title: basenameFromPath(file?.activeTab()?.preview?.path ?? file?.activeTab()?.currentPath),
+                  count: file?.tabs().length ?? 0,
+                  active: !!file && !file.presented() && file.tabs().length > 0,
+                  onRestore: () => restorePreview("files", file?.restore),
+                  onClose: () => file?.closeAll(),
+                },
+                images: {
+                  kind: "images",
+                  badge: "IMG",
+                  title: activeImage?.title ?? t("画像", "Image"),
+                  count: image?.tabs().length ?? 0,
+                  thumbnailUrl: image?.stateFor(activeImage).url ?? activeImage?.thumbnailUrl,
+                  active: !!image && !image.presented() && image.tabs().length > 0,
+                  onRestore: () => restorePreview("images", image?.restore),
+                  onClose: () => image?.closeAll(),
+                },
+                media: {
+                  kind: "media",
+                  badge: media?.currentTrack()?.kind === "audio" ? "AUD" : "VID",
+                  title: media?.currentTrack()?.name ?? t("プレイヤー", "Player"),
+                  count: media?.playlist().length ?? 0,
+                  playing: media?.playing(),
+                  active: media?.mode() === "tucked" && !!media.currentTrack(),
+                  onRestore: () => restorePreview("media", media?.expand),
+                  onClose: () => media?.close(),
+                },
+              };
+            }}
           />
         </Show>
       </Loading>

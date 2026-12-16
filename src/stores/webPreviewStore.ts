@@ -2,7 +2,7 @@ import { createSignal } from "solid-js";
 import { t } from "../i18n/locale";
 import type { ServeProcessInfo } from "../protocol/workspaceWire";
 import type { WsClient } from "../protocol/wsClient";
-import { basenameFromPath } from "./imagePreviewStore";
+import { basenameFromPath } from "../domain/hostFiles";
 
 export const MAX_WEB_PREVIEWS = 6;
 const ROUTE_STORAGE_KEY = "tailii.web.preview.routeViaHost";
@@ -99,10 +99,10 @@ export function createWebPreviewStore(
 
   async function establish(entryId: string, gen: number, target: string, kind: "url" | "html", viaHost: boolean): Promise<void> {
     if (isDemo()) {
-      if (!isCurrentGeneration(entryId, gen)) return;
       const demoHtml = `data:text/html;charset=utf-8,${encodeURIComponent(
         `<!doctype html><html><body style="background:#141210;color:#efe9dc;font-family:sans-serif;padding:20px"><h2>${t("Tailii トンネルプレビュー (Demo)", "Tailii Tunnel Preview (Demo)")}</h2><p>${target}</p><p>${t("経路", "Route")}: ${viaHost ? t("ホスト経由", "Via host") : t("標準", "Standard")}</p></body></html>`,
       )}`;
+      // 新規行を追加した直後も、読み戻さず更新関数の中で行と世代を確かめる。
       patchPreview(entryId, cur => cur.generation !== gen ? cur : {
         ...cur, phase: "ready", iframeUrl: demoHtml, externalUrl: kind === "url" ? target : undefined,
       });

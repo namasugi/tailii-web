@@ -80,8 +80,8 @@ export function createConversationHistory(browser: Browser, hide: () => void) {
   function hideConversation(): void {
     if (!visible) return;
     visible = false;
-    sheets.clear();
-    pendingSheets.clear();
+    // 親と一緒に消えるシートは自身の後始末で登録を外す。
+    // 2 列の一覧から開いた設定などは会話を閉じたあとも履歴に残る。
     hide();
   }
 

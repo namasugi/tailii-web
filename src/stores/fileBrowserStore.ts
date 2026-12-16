@@ -1,12 +1,13 @@
 import { createSignal } from "solid-js";
+import {
+  basenameFromPath, classifyFileName, decodeBase64ImageUrl, joinHostPath, normalizeHostPath, parentDirPath, relativeToRoot,
+} from "../domain/hostFiles";
 import { t } from "../i18n/locale";
 import type { FileEntry } from "../protocol/workspaceWire";
 import type { WsClient } from "../protocol/wsClient";
-import { basenameFromPath, decodeBase64ImageUrl, fetchHostFileBlob } from "./imagePreviewStore";
+import { fetchHostFileBlob } from "./imagePreviewStore";
 
 export const MAX_FILE_BROWSER_TABS = 3;
-
-export type BrowserFileCategory = "image" | "video" | "audio" | "html" | "markdown" | "other";
 
 export interface FilePreviewState {
   path: string;
@@ -36,47 +37,6 @@ export interface FileBrowserTab {
   searchResults?: FileEntry[];
   searching: boolean;
   preview?: FilePreviewState;
-}
-
-const IMAGE_EXT = /\.(?:png|jpe?g|gif|webp|heic|heif|avif|svg|bmp|ico)$/i;
-const VIDEO_EXT = /\.(?:mp4|mov|m4v|webm|mkv|ogv)$/i;
-const AUDIO_EXT = /\.(?:mp3|m4a|wav|aac|ogg|oga|flac|opus)$/i;
-const HTML_EXT = /\.(?:html?|xhtml)$/i;
-const MD_EXT = /\.(?:md|mdx|markdown)$/i;
-
-export function classifyFileName(name: string): BrowserFileCategory {
-  if (IMAGE_EXT.test(name)) return "image";
-  if (VIDEO_EXT.test(name)) return "video";
-  if (AUDIO_EXT.test(name)) return "audio";
-  if (HTML_EXT.test(name)) return "html";
-  if (MD_EXT.test(name)) return "markdown";
-  return "other";
-}
-
-export function normalizeHostPath(path: string): string {
-  const cleaned = path.replace(/\/+$/, "");
-  return cleaned || "/";
-}
-
-export function parentDirPath(path: string): string {
-  const normalized = normalizeHostPath(path);
-  if (normalized === "/") return "/";
-  const idx = normalized.lastIndexOf("/");
-  return idx <= 0 ? "/" : normalized.slice(0, idx);
-}
-
-export function joinHostPath(dir: string, name: string): string {
-  if (name.startsWith("/")) return normalizeHostPath(name);
-  const base = normalizeHostPath(dir);
-  return base === "/" ? `/${name}` : `${base}/${name}`;
-}
-
-export function relativeToRoot(root: string, target: string): string {
-  const normRoot = normalizeHostPath(root);
-  const normTarget = normalizeHostPath(target);
-  if (normTarget === normRoot) return ".";
-  const prefix = normRoot === "/" ? "/" : `${normRoot}/`;
-  return normTarget.startsWith(prefix) ? normTarget.slice(prefix.length) : normTarget;
 }
 
 const DEMO_FILES: Record<string, FileEntry[]> = {
@@ -110,6 +70,7 @@ export function createFileBrowserStore(
   const dirSeqs = new Map<string, number>();
   const fileSeqs = new Map<string, number>();
   const searchSeqs = new Map<string, number>();
+  const searchTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   function activeTab(): FileBrowserTab | undefined {
     const id = activeTabId();
@@ -120,11 +81,26 @@ export function createFileBrowserStore(
     setTabs(list => list.map(tab => tab.id === id ? updater(tab) : tab));
   }
 
+  function invalidateSearch(tabId: string): number {
+    clearTimeout(searchTimers.get(tabId));
+    searchTimers.delete(tabId);
+    const seq = (searchSeqs.get(tabId) ?? 0) + 1;
+    searchSeqs.set(tabId, seq);
+    return seq;
+  }
+
+  function forgetTab(tabId: string): void {
+    invalidateSearch(tabId);
+    dirSeqs.delete(tabId);
+    fileSeqs.delete(tabId);
+    searchSeqs.delete(tabId);
+  }
+
   async function loadDirectory(tabId: string, dirPath: string): Promise<boolean> {
     const path = normalizeHostPath(dirPath);
     const reqSeq = (dirSeqs.get(tabId) ?? 0) + 1;
     dirSeqs.set(tabId, reqSeq);
-    searchSeqs.set(tabId, (searchSeqs.get(tabId) ?? 0) + 1);
+    invalidateSearch(tabId);
     patchTab(tabId, tab => ({
       ...tab,
       currentPath: path,
@@ -250,27 +226,30 @@ export function createFileBrowserStore(
   }
 
   function setSearchQuery(tabId: string, query: string): void {
+    const tab = tabs().find(item => item.id === tabId);
+    if (!tab) return;
+    // 同じイベント内では、直前の入力がタブの読み取りにまだ反映されないことがある。
+    const reqSeq = invalidateSearch(tabId);
     const trimmed = query.trim();
     patchTab(tabId, tab => ({
       ...tab,
       searchQuery: query,
       searching: !!trimmed,
-      searchResults: trimmed ? tab.searchResults : undefined,
+      searchResults: undefined,
     }));
+    if (!trimmed) return;
+    searchTimers.set(tabId, setTimeout(() => {
+      if (searchSeqs.get(tabId) !== reqSeq) return;
+      searchTimers.delete(tabId);
+      void search(tabId, tab.rootPath, trimmed, reqSeq);
+    }, 250));
   }
 
-  async function search(tabId: string, query: string): Promise<void> {
-    const trimmed = query.trim();
-    const reqSeq = (searchSeqs.get(tabId) ?? 0) + 1;
-    searchSeqs.set(tabId, reqSeq);
-    setSearchQuery(tabId, query);
-    if (!trimmed) return;
-    const current = tabs().find(t => t.id === tabId);
-    if (!current) return;
+  async function search(tabId: string, rootPath: string, query: string, reqSeq: number): Promise<void> {
     if (isDemo()) {
-      const lower = trimmed.toLowerCase();
+      const lower = query.toLowerCase();
       const all = Object.entries(DEMO_FILES).flatMap(([dir, list]) =>
-        list.map(entry => ({ ...entry, name: relativeToRoot(current.rootPath, joinHostPath(dir, entry.name)) })),
+        list.map(entry => ({ ...entry, name: relativeToRoot(rootPath, joinHostPath(dir, entry.name)) })),
       ).filter(entry => entry.name.toLowerCase().includes(lower));
       if (searchSeqs.get(tabId) === reqSeq) {
         patchTab(tabId, tab => ({ ...tab, searchResults: all, searching: false }));
@@ -284,7 +263,7 @@ export function createFileBrowserStore(
     }
     try {
       const reply = await client.request(
-        { type: "file_search_request", v: version(), id: client.makeId(), path: current.rootPath, query: trimmed, limit: 200 },
+        { type: "file_search_request", v: version(), id: client.makeId(), path: rootPath, query, limit: 200 },
         15_000,
         { accept: msg => msg.type === "file_search_response" },
       );
@@ -315,7 +294,7 @@ export function createFileBrowserStore(
         searching: false,
       };
       const next = [...tabs(), targetTab];
-      while (next.length > MAX_FILE_BROWSER_TABS) next.shift();
+      while (next.length > MAX_FILE_BROWSER_TABS) forgetTab(next.shift()!.id);
       setTabs(next);
     }
     const openedTabId = targetTab.id;
@@ -347,9 +326,7 @@ export function createFileBrowserStore(
 
   function closeTab(id: string): void {
     const next = tabs().filter(tab => tab.id !== id);
-    dirSeqs.delete(id);
-    fileSeqs.delete(id);
-    searchSeqs.delete(id);
+    forgetTab(id);
     setTabs(next);
     if (!next.length) {
       setPresented(false);
@@ -360,6 +337,8 @@ export function createFileBrowserStore(
   }
 
   function closeAll(): void {
+    for (const timer of searchTimers.values()) clearTimeout(timer);
+    searchTimers.clear();
     dirSeqs.clear();
     fileSeqs.clear();
     searchSeqs.clear();
@@ -400,7 +379,7 @@ export function createFileBrowserStore(
 
   return {
     tabs, activeTabId, activeTab, presented,
-    open, loadDirectory, loadFile, setSearchQuery, search, downloadFile,
+    open, loadDirectory, loadFile, setSearchQuery, downloadFile,
     selectTab, closeTab, closeAll, minimize, restore,
     visibleEntries, siblingImages, siblingMedia,
     toggleHidden(id: string) { patchTab(id, tab => ({ ...tab, showHidden: !tab.showHidden })); },

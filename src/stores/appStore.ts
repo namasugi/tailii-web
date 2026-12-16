@@ -338,8 +338,7 @@ export function createAppStore(options: StoreOptions = {}) {
   }
 
   function resetLiveData(): void {
-    chat.leave();
-    chat.clearPendingInitialMessages();
+    chat.resetEndpoint();
     auth.reset();
     clearTimeout(refreshTimer);
     clearInterval(updateTimer);

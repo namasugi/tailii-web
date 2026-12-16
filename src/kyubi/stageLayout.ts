@@ -12,11 +12,11 @@ export type Stance = typeof stances[number];
 
 export const stanceLayout = {
   stand: {
-    image: "standing.png", width: 864, height: 1152,
+    image: "standing.webp", width: 864, height: 1152,
     face: { x: .5, y: .266 }, tailRootY: 489 - designHeaderHeight,
   },
   lie: {
-    image: "lying.png", width: 748, height: 943,
+    image: "lying.webp", width: 748, height: 943,
     face: { x: .5, y: .542 }, tailRootY: 522 - designHeaderHeight,
   },
 } satisfies Record<Stance, {

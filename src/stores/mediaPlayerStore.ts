@@ -1,8 +1,8 @@
 import { createSignal } from "solid-js";
 import { t } from "../i18n/locale";
 import type { WsClient } from "../protocol/wsClient";
-import { classifyFileName, joinHostPath, parentDirPath } from "./fileBrowserStore";
-import { basenameFromPath, fetchHostFileBlob } from "./imagePreviewStore";
+import { basenameFromPath, classifyFileName, joinHostPath, parentDirPath } from "../domain/hostFiles";
+import { fetchHostFileBlob } from "./imagePreviewStore";
 
 export type MediaRepeatMode = "off" | "all" | "one";
 export type MediaPlayerMode = "closed" | "expanded" | "pip" | "mini" | "tucked";
@@ -57,6 +57,7 @@ export function createMediaPlayerStore(
   let loadController: AbortController | undefined;
   let blobUrl: string | undefined;
   let loadSeq = 0;
+  let playlistSeq = 0;
 
   const currentTrack = () => playlist()[index()];
 
@@ -124,7 +125,7 @@ export function createMediaPlayerStore(
     }
   }
 
-  async function populateSiblingPlaylist(path: string): Promise<void> {
+  async function populateSiblingPlaylist(path: string, seq: number): Promise<void> {
     if (isDemo()) return;
     const client = socket();
     if (!client) return;
@@ -135,7 +136,7 @@ export function createMediaPlayerStore(
         10_000,
         { accept: msg => msg.type === "file_list_response" },
       );
-      if (reply.type !== "file_list_response") return;
+      if (seq !== playlistSeq || reply.type !== "file_list_response") return;
       const tracks: MediaTrack[] = reply.entries
         .filter(e => e.kind === "file")
         .flatMap(e => {
@@ -154,6 +155,7 @@ export function createMediaPlayerStore(
   }
 
   function open(path: string, providedPlaylist?: MediaTrack[]): void {
+    const seq = ++playlistSeq;
     const cat = classifyFileName(path);
     const kind: "video" | "audio" = cat === "audio" ? "audio" : "video";
     const list = providedPlaylist && providedPlaylist.length > 0
@@ -167,7 +169,7 @@ export function createMediaPlayerStore(
     const target = list[idx]!;
     void resolveTrackSource(target);
     if (!providedPlaylist || providedPlaylist.length <= 1) {
-      void populateSiblingPlaylist(path);
+      void populateSiblingPlaylist(path, seq);
     }
   }
 
@@ -222,6 +224,7 @@ export function createMediaPlayerStore(
   }
 
   function close(): void {
+    playlistSeq++;
     loadController?.abort();
     loadController = undefined;
     revokeBlob();

@@ -7,6 +7,8 @@ import { Sheet } from "./Sheet";
 import { SignalSpinner, UiIcon } from "./UiIcon";
 import "./imagePreview.css";
 
+export { createImagePreviewStore } from "../stores/imagePreviewStore";
+
 export interface ImagePreviewSheetProps {
   store: ImagePreviewStore;
   onMinimize: () => void;

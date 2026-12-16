@@ -249,7 +249,7 @@
 .filter-save:hover::before { background: #FFF9EF; }
 .filter-save:active::before { transform: translateY(1px); }
 .filter-actions button:not(.filter-save):not(:disabled):hover { color: var(--bone); }
-@media (max-width: 360px) {
+@container (max-width: 360px) {
   .filter-actions { column-gap: 0; }
   .filter-actions button { font-size: 12px; padding-inline: 4px; }
   .filter-actions .filter-save { padding-inline: 9px 6px; gap: 3px; }

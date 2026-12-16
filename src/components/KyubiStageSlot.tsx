@@ -6,18 +6,19 @@ import { animateStage, kyubiAssetBase, type StageView, type StageVoiceCue, type 
 import { standingFloorRatio, walkSprite, walkSpriteStyle } from "../kyubi/walkSprite";
 import { createStancePress } from "../kyubi/stancePress";
 import {
-  readStance, saveStance, stageHeight, stageWidth, stanceLayout, stances, tailPositions,
+  readStance, saveStance, stageHeight, stageWidth, stanceLayout, tailPositions,
   type StagePending, type Stance,
 } from "../kyubi/stageLayout";
 import { createBandMotion } from "../motion/bandMotion";
-import { announceTailOpen, registerTailStage } from "../motion/tailOrigin";
+import { registerTailStage } from "../motion/tailOrigin";
 import { Ticker } from "../motion/Ticker";
 import { sessionRecoveryText } from "./sessionRecovery";
+import { topSheetElement } from "./Sheet";
 
 export interface KyubiStageProps {
   slots: readonly KyubiTailSlot[];
   total?: number;
-  onOpen: (item: SessionListItem) => void;
+  onOpen: (item: SessionListItem, source?: "tail") => void;
   pending?: StagePending & { item?: SessionListItem };
   pinCue?: TailPinCue;
   voiceCue?: StageVoiceCue;
@@ -47,6 +48,15 @@ function tailTooltip(slot: KyubiTailSlot) {
   return slot.snippet && slot.snippet !== slot.item.title ? `${title}\n${slot.snippet}` : title;
 }
 
+async function imageDecoded(image: HTMLImageElement): Promise<boolean> {
+  try {
+    await image.decode?.();
+    return image.naturalWidth > 0;
+  } catch {
+    return false;
+  }
+}
+
 function ApprovalCopy(props: { pending: NonNullable<KyubiStageProps["pending"]> }) {
   const label = () => props.pending.kind === "question"
     ? t("回答待ち", "Needs answer")
@@ -68,7 +78,10 @@ function ApprovalCopy(props: { pending: NonNullable<KyubiStageProps["pending"]> 
 export function KyubiStageSlot(props: KyubiStageProps) {
   const slots = createMemo(() => props.slots.slice(0, 9));
   const keys = createMemo(() => slots().map(({ item }) => item.key));
-  const [stance, setStance] = createSignal<Stance>(readStance());
+  const initialStance = readStance();
+  const [stance, setStance] = createSignal<Stance>(initialStance);
+  const [poseImages, setPoseImages] = createSignal<readonly Stance[]>([initialStance]);
+  const [needsWalkSprite, setNeedsWalkSprite] = createSignal(false);
   const positions = createMemo(() => tailPositions(slots().length, stance()));
   const posePress = createStancePress();
   const switchLabel = () => stance() === "stand"
@@ -104,13 +117,54 @@ export function KyubiStageSlot(props: KyubiStageProps) {
     (key) => band.sync(key),
   );
   onCleanup(band.dispose);
-  let walkImageLoaded = false;
+  const loadedPoseImages = new Set<Stance>();
+  let requestedStance: Stance | undefined;
+  let disposed = false;
   let animation: ReturnType<typeof animateStage> | undefined;
-  const switchStance = () => {
-    const next = stance() === "stand" ? "lie" : "stand";
+  const ensurePoseImage = (pose: Stance) => {
+    setPoseImages((images) => images.includes(pose) ? images : [...images, pose]);
+  };
+  const showStance = (next: Stance) => {
+    requestedStance = undefined;
+    setCharacterDrawn(false);
     setStance(next);
     saveStance(next);
     props.onStanceChange?.(next);
+  };
+  const switchStance = () => {
+    const next = stance() === "stand" ? "lie" : "stand";
+    if (loadedPoseImages.has(next)) showStance(next);
+    else if (requestedStance !== next) {
+      // 切り替え先の絵が描けるまで、今の姿と尾を保つ。
+      requestedStance = next;
+      ensurePoseImage(next);
+    }
+  };
+  const failPoseImage = (pose: Stance) => {
+    if (disposed) return;
+    if (requestedStance === pose) requestedStance = undefined;
+    setPoseImages((images) => images.filter((entry) => entry !== pose));
+  };
+  const loadPoseImage = async (image: HTMLImageElement, pose: Stance) => {
+    const decoded = await imageDecoded(image);
+    if (disposed || !image.isConnected) return;
+    if (!decoded) {
+      failPoseImage(pose);
+      return;
+    }
+    loadedPoseImages.add(pose);
+    if (requestedStance === pose) showStance(pose);
+  };
+  const finishWalkSprite = (ready: boolean) => {
+    if (disposed) return;
+    if (!ready) setNeedsWalkSprite(false);
+    animation?.walkImageReady(ready);
+  };
+  const loadWalkSprite = async (image: HTMLImageElement) => {
+    const hasExpectedSize = image.naturalWidth === walkSprite.width * walkSprite.columns
+      && image.naturalHeight === walkSprite.height * walkSprite.rows;
+    const ready = hasExpectedSize && await imageDecoded(image);
+    if (image.isConnected) finishWalkSprite(ready);
   };
 
   props.revealRef?.((phase) => animation?.reveal(phase));
@@ -123,10 +177,6 @@ export function KyubiStageSlot(props: KyubiStageProps) {
     swing: (key, run) => !!animation?.swing(key, run),
     reverse: (key) => animation?.reverseSwing(key),
   }));
-  const openFromTail = (item: SessionListItem) => {
-    announceTailOpen(item.key);
-    props.onOpen(item);
-  };
   createEffect(
     () => ({
       stance: stance(), slots: slots(), positions: positions(), attention: attention(), keyboardTail: keyboardTail(), poseFocused: poseFocused(),
@@ -138,13 +188,18 @@ export function KyubiStageSlot(props: KyubiStageProps) {
           tailCanvas, characterCanvas, setTailsDrawn, setCharacterDrawn,
           props.isUncovered, setView, ground,
           () => props.voiceAmplitude?.() ?? 0,
+          () => setNeedsWalkSprite(true),
+          ensurePoseImage,
         );
-        animation.walkImageReady(walkImageLoaded);
       }
       animation.update(state);
     },
   );
-  onCleanup(() => animation?.dispose());
+  createEffect(() => !!topSheetElement(), () => animation?.syncCoverage());
+  onCleanup(() => {
+    disposed = true;
+    animation?.dispose();
+  });
 
   return (
     <section class="kyubi-stage" ref={stageSection} aria-label={t("九尾の会話", "Kyubi sessions")}>
@@ -154,7 +209,7 @@ export function KyubiStageSlot(props: KyubiStageProps) {
           if (event.target !== tailCanvas) return;
           const tail = animation?.tailAt(event.clientX, event.clientY);
           const current = tail && slots().find(({ item }) => item.key === tail.item.key);
-          if (current) openFromTail(current.item);
+          if (current) props.onOpen(current.item, "tail");
         }}
         onPointerDown={(event) => {
           if (event.isPrimary) animation?.point(event.clientX, event.clientY);
@@ -197,24 +252,24 @@ export function KyubiStageSlot(props: KyubiStageProps) {
             "--kyubi-sole-overhang": (1 - standingFloorRatio) * 100 + "%",
             "--front-width": String(1 - Math.max(Math.abs(pose()?.lookAhead ?? 0) * .45, (pose()?.poseShift ?? 0) * 2) * .18),
           }}>
-          <For each={stances}>
+          <For each={poseImages()}>
             {(pose) => (
               <img data-stance={pose} src={kyubiAssetBase + stanceLayout[pose].image} alt=""
-                width={stanceLayout[pose].width} height={stanceLayout[pose].height} draggable={false} />
+                width={stanceLayout[pose].width} height={stanceLayout[pose].height} draggable={false}
+                onLoad={(event) => { void loadPoseImage(event.currentTarget, pose); }}
+                onError={() => failPoseImage(pose)} />
             )}
           </For>
           <canvas ref={characterCanvas} aria-hidden="true" />
-          <div class="kyubi-walk-sprite" aria-hidden="true" style={{ scale: pose()?.facing === -1 ? "-1 1" : "1" }}>
-            <img src={kyubiAssetBase + "walk-right.webp?v=r2b"} decoding="sync" width={walkSprite.width * walkSprite.columns}
-              height={walkSprite.height * walkSprite.rows} alt="" draggable={false}
-              style={walkSpriteStyle(spriteFrame())}
-              onLoad={(event) => {
-                const { naturalWidth, naturalHeight } = event.currentTarget;
-                walkImageLoaded = naturalWidth === walkSprite.width * walkSprite.columns
-                  && naturalHeight === walkSprite.height * walkSprite.rows;
-                animation?.walkImageReady(walkImageLoaded);
-              }} />
-          </div>
+          <Show when={needsWalkSprite()}>
+            <div class="kyubi-walk-sprite" aria-hidden="true" style={{ scale: pose()?.facing === -1 ? "-1 1" : "1" }}>
+              <img src={kyubiAssetBase + "walk-right.webp?v=r2b"} decoding="async" fetchpriority="low" width={walkSprite.width * walkSprite.columns}
+                height={walkSprite.height * walkSprite.rows} alt="" draggable={false}
+                style={walkSpriteStyle(spriteFrame())}
+                onLoad={(event) => { void loadWalkSprite(event.currentTarget); }}
+                onError={() => finishWalkSprite(false)} />
+            </div>
+          </Show>
           <button type="button" class="kyubi-pose-switch"
             aria-label={switchLabel()}
             title={switchLabel()}
@@ -252,7 +307,7 @@ export function KyubiStageSlot(props: KyubiStageProps) {
                     onPointerLeave={() => { if (hovered() === key) setHovered(undefined); }}
                     onFocus={(event) => setFocused({ key, keyboard: event.currentTarget.matches(":focus-visible") })}
                     onBlur={() => { if (focused()?.key === key) setFocused(undefined); }}
-                    onClick={() => openFromTail(slot().item)}
+                    onClick={() => props.onOpen(slot().item, "tail")}
                   >
                     <span class="tail-number" aria-hidden="true">{String(slot().number).padStart(2, "0")}</span>
                     <span class="tail-title" aria-hidden="true">{slot().item.title}</span>

@@ -48,7 +48,7 @@ export function createPreview(figure: HTMLElement, stance: Stance, redraw: () =>
       const options = {
         stance,
         reducedMotion,
-        partUrl: (id: string) => `/kyubi/model/parts/${encodeURIComponent(id)}.png`,
+        partUrl: (id: string) => `${import.meta.env.BASE_URL}kyubi/model/parts/${encodeURIComponent(id)}.webp`,
       };
       const mounted = await mount(canvas, options);
       if (desiredMotion === reducedMotion) rig = mounted;
