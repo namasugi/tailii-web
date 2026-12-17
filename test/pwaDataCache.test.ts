@@ -44,6 +44,51 @@ function makeLiveItem(overrides: Partial<SessionListItem> = {}): SessionListItem
   };
 }
 
+/** 稼働中の会話 live-1 を返すホストの代わり（履歴 2 行・再接続は成功）。 */
+function makeMockSocket(): { client: WsClient; sent: ControlMessage[] } {
+  const sent: ControlMessage[] = [];
+  let seq = 0;
+  const client = {
+    makeId: () => `req-${++seq}`,
+    send: vi.fn((msg: ControlMessage) => { sent.push(msg); }),
+    request: vi.fn(async (msg: ControlMessage) => {
+      sent.push(msg);
+      if (msg.type === "session_alive_query") {
+        return { type: "session_alive_query_result", v: 2, id: msg.id, name: msg.name, alive: true } satisfies MessageOf<"session_alive_query_result">;
+      }
+      if (msg.type === "history_page_request") {
+        return {
+          type: "history_page_response",
+          v: 2,
+          id: msg.id,
+          lines: [
+            JSON.stringify({ type: "chat_output", v: 2, streamId: "s-1", role: "user", text: "最初の質問", eof: true }),
+            JSON.stringify({ type: "chat_output", v: 2, streamId: "s-2", role: "assistant", text: "最初の回答", eof: true }),
+          ],
+          hasMore: true,
+          hostNowMs: 20_000,
+        } satisfies MessageOf<"history_page_response">;
+      }
+      if (msg.type === "session_reattach") {
+        return {
+          type: "session_list_response",
+          v: 2,
+          id: msg.id,
+          sessions: [{
+            name: "live-1",
+            cwd: "/project",
+            alive: true,
+            agent: "claude",
+            providerSessionId: "sess-1",
+          }],
+        } satisfies MessageOf<"session_list_response">;
+      }
+      throw new Error(`unexpected ${msg.type}`);
+    }),
+  } as unknown as WsClient;
+  return { client, sent };
+}
+
 describe("pwaDataCache", () => {
   it("確定済みの行だけを末尾から上限件数まで抽出する", () => {
     const rows: ChatRow[] = [
@@ -143,54 +188,158 @@ describe("pwaDataCache", () => {
     expect(await cache.loadFile(ep, `/project/f-${PWA_FILE_CACHE_MAX_ENTRIES + 2}.ts`, 1000, 10)).toBeDefined();
   });
 
+  it("会話ログの合計が上限を超えると、endpoint をまたいで savedAt の古い順に消す", async () => {
+    let now = 1_000_000;
+    // 1 件はおよそ 1,100 バイト。3 件で上限を超える。
+    const cache = createMemoryPwaDataCache(() => now, { chatLogMaxTotalBytes: 3_000 });
+    const epA = "wss://host-a.example/ws";
+    const epB = "wss://host-b.example/ws";
+    const save = (ep: string, key: string) => cache.saveChatLog(ep, key, {
+      rows: [makeTextRow(`r-${key}`, "x".repeat(1_000))],
+      hasMoreHost: false,
+    });
+
+    await save(epA, "claude:a1");
+    now += 10;
+    await save(epB, "claude:b1");
+    expect(await cache.loadChatLog(epA, "claude:a1")).toBeDefined();
+    now += 10;
+    await save(epB, "claude:b2");
+    // endpoint ごとには 1〜2 件でも、合計で上限を超えるので一番古い epA の 1 件が消える
+    expect(await cache.loadChatLog(epA, "claude:a1")).toBeUndefined();
+    expect(await cache.loadChatLog(epB, "claude:b1")).toBeDefined();
+    expect(await cache.loadChatLog(epB, "claude:b2")).toBeDefined();
+
+    // 古い記録を上書き保存すると新しい扱いになり、次に追い出されるのはもう一方
+    now += 10;
+    await save(epB, "claude:b1");
+    now += 10;
+    await save(epA, "claude:a2");
+    expect(await cache.loadChatLog(epB, "claude:b2")).toBeUndefined();
+    expect(await cache.loadChatLog(epB, "claude:b1")).toBeDefined();
+    expect(await cache.loadChatLog(epA, "claude:a2")).toBeDefined();
+  });
+
+  it("いま保存した 1 件は時刻が古くても残し、1 件で上限を超えるものは保存しない", async () => {
+    let now = 1_000_000;
+    const cache = createMemoryPwaDataCache(() => now, { chatLogMaxTotalBytes: 3_000 });
+    const ep = "wss://host-a.example/ws";
+    const save = (key: string, length: number) => cache.saveChatLog(ep, key, {
+      rows: [makeTextRow(`r-${key}`, "x".repeat(length))],
+      hasMoreHost: false,
+    });
+
+    await save("claude:k1", 1_000);
+    now += 10;
+    await save("claude:k2", 1_000);
+    // 時計が戻って、いま保存した 1 件が一番古い時刻になっても、それは消さずにほかを消す
+    now -= 1_000;
+    await save("claude:k3", 1_000);
+    expect(await cache.loadChatLog(ep, "claude:k3")).toBeDefined();
+    expect(await cache.loadChatLog(ep, "claude:k1")).toBeUndefined();
+    expect(await cache.loadChatLog(ep, "claude:k2")).toBeDefined();
+
+    // 1 件で上限を超える保存は捨て、ほかを追い出さない。同じキーの前回の記録も消す
+    now += 2_000;
+    await save("claude:k2", 5_000);
+    expect(await cache.loadChatLog(ep, "claude:k2")).toBeUndefined();
+    expect(await cache.loadChatLog(ep, "claude:k3")).toBeDefined();
+  });
+
+  it("日本語の本文は 1 文字 1 バイトより大きく数える", async () => {
+    let now = 1_000_000;
+    const cache = createMemoryPwaDataCache(() => now, { chatLogMaxTotalBytes: 3_000 });
+    const ep = "wss://host-a.example/ws";
+    // 1,000 文字の日本語 2 件。1 文字 1 バイトなら 2 件とも収まるが、2 バイトで数えると収まらない
+    await cache.saveChatLog(ep, "claude:j1", { rows: [makeTextRow("j1", "あ".repeat(1_000))], hasMoreHost: false });
+    now += 10;
+    await cache.saveChatLog(ep, "claude:j2", { rows: [makeTextRow("j2", "い".repeat(1_000))], hasMoreHost: false });
+    expect(await cache.loadChatLog(ep, "claude:j1")).toBeUndefined();
+    expect(await cache.loadChatLog(ep, "claude:j2")).toBeDefined();
+  });
+
+  it("会話ログとファイルの上限は独立していて、ファイルを多く保存しても会話ログは追い出されない", async () => {
+    let now = 1_000_000;
+    const cache = createMemoryPwaDataCache(() => now, { chatLogMaxTotalBytes: 3_000, fileMaxTotalBytes: 3_000 });
+    const ep = "wss://host-a.example/ws";
+    await cache.saveChatLog(ep, "claude:s1", { rows: [makeTextRow("r1", "x".repeat(1_000))], hasMoreHost: false });
+    for (let i = 0; i < 5; i++) {
+      now += 10;
+      await cache.saveFile(ep, { path: `/project/f-${i}.txt`, kind: "text", size: 1_000, mtimeMs: 1000, content: "y".repeat(1_000) });
+    }
+    expect(await cache.loadChatLog(ep, "claude:s1")).toBeDefined();
+    // ファイルは自分の上限の中で古い順に消える
+    expect(await cache.loadFile(ep, "/project/f-0.txt", 1000, 1_000)).toBeUndefined();
+    expect(await cache.loadFile(ep, "/project/f-2.txt", 1000, 1_000)).toBeUndefined();
+    expect(await cache.loadFile(ep, "/project/f-3.txt", 1000, 1_000)).toBeDefined();
+    expect(await cache.loadFile(ep, "/project/f-4.txt", 1000, 1_000)).toBeDefined();
+
+    // 1 件でファイルの上限を超えるものは保存しない（ほかのファイルも残る）
+    now += 10;
+    await cache.saveFile(ep, { path: "/project/big.txt", kind: "text", size: 4_000, mtimeMs: 1000, content: "z".repeat(4_000) });
+    expect(await cache.loadFile(ep, "/project/big.txt", 1000, 4_000)).toBeUndefined();
+    expect(await cache.loadFile(ep, "/project/f-4.txt", 1000, 1_000)).toBeDefined();
+  });
+
+  it("touchChatLog は時刻だけ進めて追い出しと期限の順を後ろへ回し、記録が無ければ何も作らない", async () => {
+    let now = 1_000_000;
+    const cache = createMemoryPwaDataCache(() => now, { chatLogMaxTotalBytes: 3_000 });
+    const ep = "wss://host-a.example/ws";
+    const save = (key: string) => cache.saveChatLog(ep, key, {
+      rows: [makeTextRow(`r-${key}`, "x".repeat(1_000))],
+      hasMoreHost: false,
+    });
+    await save("claude:k1");
+    now += 10;
+    await save("claude:k2");
+    // 一番古い k1 を開いた扱いにすると、次に追い出されるのは k2
+    now += 10;
+    await cache.touchChatLog(ep, "claude:k1");
+    now += 10;
+    await save("claude:k3");
+    expect(await cache.loadChatLog(ep, "claude:k2")).toBeUndefined();
+    const k1 = await cache.loadChatLog(ep, "claude:k1");
+    expect(k1?.rows[0]?.id).toBe("r-claude:k1");
+    expect(k1?.savedAt).toBe(1_000_020);
+
+    // 期限は最後に開いてから数える
+    now = 1_000_020 + PWA_CHAT_LOG_TTL_MS - 1;
+    await cache.touchChatLog(ep, "claude:k1");
+    now += PWA_CHAT_LOG_TTL_MS - 1;
+    expect(await cache.loadChatLog(ep, "claude:k1")).toBeDefined();
+
+    // 記録が無い・消した後は何も作らない
+    await cache.touchChatLog(ep, "claude:none");
+    expect(await cache.loadChatLog(ep, "claude:none")).toBeUndefined();
+    await cache.deleteChatLog(ep, "claude:k1");
+    await cache.touchChatLog(ep, "claude:k1");
+    expect(await cache.loadChatLog(ep, "claude:k1")).toBeUndefined();
+  });
+
+  it("期限切れの掃除は、読まれていない記録も全 endpoint から消す", async () => {
+    let now = 1_000_000;
+    const cache = createMemoryPwaDataCache(() => now);
+    const epA = "wss://host-a.example/ws";
+    const epB = "wss://host-b.example/ws";
+    await cache.saveChatLog(epA, "claude:old", { rows: [makeTextRow("o", "old")], hasMoreHost: false });
+    await cache.saveFile(epB, { path: "/project/old.txt", kind: "text", size: 3, mtimeMs: 1000, content: "old" });
+    const start = now;
+    now += PWA_CHAT_LOG_TTL_MS - 1_000;
+    await cache.saveChatLog(epB, "claude:new", { rows: [makeTextRow("n", "new")], hasMoreHost: false });
+
+    now = start + PWA_CHAT_LOG_TTL_MS + 1;
+    await cache.purgeExpired();
+    // 時計を戻して読む（読むときの期限判定ではなく、掃除で消えたかを確かめる）
+    now = start;
+    expect(await cache.loadChatLog(epA, "claude:old")).toBeUndefined();
+    expect(await cache.loadFile(epB, "/project/old.txt", 1000, 3)).toBeUndefined();
+    expect(await cache.loadChatLog(epB, "claude:new")).toBeDefined();
+  });
+
   it("chatStore は永続キャッシュから即時復元し、再起動後は history_page_request を省略して差分 reattach する", async () => {
     const dataCache = createMemoryPwaDataCache();
     const endpoint = "wss://host-a.example/ws";
     const item = makeLiveItem();
-
-    const makeMockSocket = () => {
-      const sent: ControlMessage[] = [];
-      let seq = 0;
-      const client = {
-        makeId: () => `req-${++seq}`,
-        send: vi.fn((msg: ControlMessage) => { sent.push(msg); }),
-        request: vi.fn(async (msg: ControlMessage) => {
-          sent.push(msg);
-          if (msg.type === "session_alive_query") {
-            return { type: "session_alive_query_result", v: 2, id: msg.id, name: msg.name, alive: true } satisfies MessageOf<"session_alive_query_result">;
-          }
-          if (msg.type === "history_page_request") {
-            return {
-              type: "history_page_response",
-              v: 2,
-              id: msg.id,
-              lines: [
-                JSON.stringify({ type: "chat_output", v: 2, streamId: "s-1", role: "user", text: "最初の質問", eof: true }),
-                JSON.stringify({ type: "chat_output", v: 2, streamId: "s-2", role: "assistant", text: "最初の回答", eof: true }),
-              ],
-              hasMore: true,
-              hostNowMs: 20_000,
-            } satisfies MessageOf<"history_page_response">;
-          }
-          if (msg.type === "session_reattach") {
-            return {
-              type: "session_list_response",
-              v: 2,
-              id: msg.id,
-              sessions: [{
-                name: "live-1",
-                cwd: "/project",
-                alive: true,
-                agent: "claude",
-                providerSessionId: "sess-1",
-              }],
-            } satisfies MessageOf<"session_list_response">;
-          }
-          throw new Error(`unexpected ${msg.type}`);
-        }),
-      } as unknown as WsClient;
-      return { client, sent };
-    };
 
     // 1回目: キャッシュが空なので history_page_request を取り、leave 時に永続保存する
     const firstSocket = makeMockSocket();
@@ -221,6 +370,48 @@ describe("pwaDataCache", () => {
     // clearCache で永続キャッシュも消える
     store2.clearCache(item.key);
     expect(await dataCache.loadChatLog(endpoint, item.key)).toBeUndefined();
+  });
+
+  it("chatStore.open は永続キャッシュから復元したときもメモリから戻したときも記録の時刻を進める", async () => {
+    const dataCache = createMemoryPwaDataCache();
+    const endpoint = "wss://host-a.example/ws";
+    const item = makeLiveItem();
+    const other = makeLiveItem({ key: "claude:sess-2", sessionId: "sess-2", sessionName: "live-2", title: "Other" });
+
+    const first = makeMockSocket();
+    const store1 = createChatStore(() => first.client, () => 2, () => false, () => {}, () => {}, { endpoint: () => endpoint, dataCache });
+    store1.open(item);
+    await vi.waitFor(() => expect(store1.link()).toBe("ready"));
+    store1.leave();
+    expect(await dataCache.loadChatLog(endpoint, item.key)).toBeDefined();
+
+    // 永続キャッシュからの復元: 読めた後に touch する
+    const touch = vi.spyOn(dataCache, "touchChatLog");
+    const second = makeMockSocket();
+    const store2 = createChatStore(() => second.client, () => 2, () => false, () => {}, () => {}, { endpoint: () => endpoint, dataCache });
+    store2.open(item);
+    await vi.waitFor(() => expect(touch).toHaveBeenCalledWith(endpoint, item.key));
+    await vi.waitFor(() => expect(store2.link()).toBe("ready"));
+
+    // メモリ（cachedConversations）から戻したとき
+    touch.mockClear();
+    store2.open(other);
+    store2.open(item);
+    expect(touch).toHaveBeenCalledWith(endpoint, item.key);
+
+    // 記録の無い会話を開いても touch しない（復元できなかったため）
+    touch.mockClear();
+    const third = makeMockSocket();
+    const store3 = createChatStore(() => third.client, () => 2, () => false, () => {}, () => {}, { endpoint: () => endpoint, dataCache });
+    store3.open(other);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(touch).not.toHaveBeenCalled();
+
+    // デモでは何もしない
+    const demo = createChatStore(() => undefined, () => 2, () => true, () => {}, () => {}, { endpoint: () => endpoint, dataCache });
+    demo.open(item);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(touch).not.toHaveBeenCalled();
   });
 
   it("fileBrowserStore は mtimeMs と size が変わらなければ file_read_request を送らずキャッシュ表示する", async () => {

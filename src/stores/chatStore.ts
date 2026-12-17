@@ -635,6 +635,9 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
       if (cachedLive) {
         setHasMore(cachedLive.hasMoreHost);
         publishNow(cachedLive, false);
+        // 開いた会話を最近使ったものにする（止まっている会話は内容が変わらず保存し直されないため）
+        const ep = cachedLive.endpoint ?? cacheEndpoint();
+        if (dataCache.enabled && ep && ep !== "demo") void dataCache.touchChatLog(ep, item.key);
       } else if (dataCache.enabled) {
         const ep = cacheEndpoint();
         if (ep && ep !== "demo") {
@@ -642,6 +645,7 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
           const promise = dataCache.loadChatLog(ep, item.key).then(cached => {
             if (target.hydratePromise !== promise) return;
             target.hydratePromise = undefined;
+            if (cached) void dataCache.touchChatLog(ep, item.key);
             if (!cached || cached.rows.length === 0 || current !== target) return;
             if (target.timeline.list().length > 0) return;
             target.timeline.restoreRows(cached.rows);
