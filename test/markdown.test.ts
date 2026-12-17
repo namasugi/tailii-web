@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isSafeMarkdownUrl, parseInlineMarkdown, parseMarkdown } from "../src/domain/markdown";
+import { isSafeMarkdownUrl, parseInlineMarkdown, parseMarkdown, parseMarkdownCached } from "../src/domain/markdown";
 
 describe("markdown parser", () => {
   it("parses headings, paragraphs, bold, italic, strikethrough, inline code, and safe links", () => {
@@ -248,6 +248,13 @@ describe("markdown parser", () => {
       { type: "link", href: "https://example.com/docs", children: [{ type: "text", value: "https://example.com/docs" }] },
       { type: "text", value: "を参照してください" },
     ]);
+
+    // LRU キャッシュは同一本文の確定済みパース結果を再利用する
+    const sample = "# Cached\n\n- **item**";
+    const first = parseMarkdownCached(sample);
+    const second = parseMarkdownCached(sample);
+    expect(second).toBe(first);
+    expect(first).toEqual(parseMarkdown(sample));
 
     // L-5: Heading parser stays linear-time on pathological long whitespace lines
     const headingStart = performance.now();

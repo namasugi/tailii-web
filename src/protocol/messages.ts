@@ -364,6 +364,8 @@ export interface WebUpdateStatus {
   v: number;
   /** 動いている Web サーバーの版。 */
   version: string;
+  /** 配信中の静的アセットのビルド識別子（同一 version の再ビルドも検知する）。 */
+  buildId?: string;
   /** 見張り役（`tailii web`）がいて、画面から更新を頼めるか。 */
   supervised: boolean;
   autoUpdate: boolean;

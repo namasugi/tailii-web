@@ -421,6 +421,7 @@ const MIME_TYPES: Readonly<Record<string, string>> = {
   ".js": "text/javascript; charset=utf-8",
   ".mjs": "text/javascript; charset=utf-8",
   ".json": "application/json; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
   ".svg": "image/svg+xml",
   ".png": "image/png",
   ".jpg": "image/jpeg",
@@ -447,7 +448,17 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
   const log = options.log ?? console.error;
   const createEngine = options.createEngine ?? createHostEngineBridge(options);
   const version = options.version ?? (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
-  const wsServer = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES });
+  const wsServer = new WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_MESSAGE_BYTES,
+    // 1KB 超の JSON 履歴・ファイル・差分フレームだけ軽量圧縮し、小フレームの遅延と接続ごとの圧縮辞書メモリを抑える。
+    perMessageDeflate: {
+      threshold: 1024,
+      clientNoContextTakeover: true,
+      serverNoContextTakeover: true,
+      zlibDeflateOptions: { level: 3 },
+    },
+  });
   wsServer.on("headers", (headers) => headers.push(...UPGRADE_SECURITY_HEADERS));
   const connections = new Set<Promise<void>>();
   const alive = new WeakSet<WebSocket>();
@@ -456,8 +467,18 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
   let listeningPort: number | undefined;
   const tunnelRegistry = createTunnelProxyRegistry(() => listeningPort);
   let closing = false;
+  const readBuildId = (): string | undefined => {
+    if (!options.staticDir) return undefined;
+    try {
+      const value = readFileSync(resolve(options.staticDir, "build-id.txt"), "utf8").trim();
+      return value || undefined;
+    } catch {
+      return undefined;
+    }
+  };
   const updateBridge = createUpdateBridge({
     version,
+    buildId: readBuildId,
     ...(options.updateStatusPath && options.updateSettingsPath && options.onRestartRequested
       ? { statusPath: options.updateStatusPath, settingsPath: options.updateSettingsPath }
       : {}),
@@ -475,8 +496,9 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
     for (const [name, value] of SECURITY_HEADERS) response.setHeader(name, value);
 
     if (request.method === "GET" && pathname === "/health") {
+      const buildId = readBuildId();
       response.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-      response.end(JSON.stringify({ ok: true, wsPath: WS_PATH, version }));
+      response.end(JSON.stringify({ ok: true, wsPath: WS_PATH, version, ...(buildId ? { buildId } : {}) }));
       return;
     }
     if (pathname === "/media" || pathname.startsWith("/media/")) {
@@ -500,14 +522,14 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Ru
       }
       const ext = extname(result.path).toLowerCase();
       response.setHeader("Content-Type", MIME_TYPES[ext] ?? "application/octet-stream");
-      if (result.kind === "spa_fallback" || ext === ".html") {
-        response.setHeader("Cache-Control", "no-cache");
+      if (result.kind === "spa_fallback" || ext === ".html" || ext === ".webmanifest" || pathname.endsWith("/manifest.json")) {
+        response.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
       } else if (pathname.startsWith("/assets/")) {
         response.setHeader("Cache-Control", "public, max-age=31536000, immutable");
       } else {
         response.setHeader("Cache-Control", "public, max-age=300");
       }
-      const compressible = ext === ".js" || ext === ".mjs" || ext === ".css" || ext === ".html" || ext === ".svg" || ext === ".json";
+      const compressible = ext === ".js" || ext === ".mjs" || ext === ".css" || ext === ".html" || ext === ".svg" || ext === ".json" || ext === ".webmanifest";
       const acceptEnc = String(request.headers["accept-encoding"] ?? "");
       const allowsEncoding = (enc: "br" | "gzip"): boolean => acceptEnc.split(",").some((part) => {
         const [rawName, ...params] = part.trim().toLowerCase().split(";");

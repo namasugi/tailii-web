@@ -641,4 +641,32 @@ process.stdout.write(JSON.stringify({ pid: process.pid }) + "\\n");
     }
     expect(convertHeicToPng).toHaveBeenCalledTimes(1);
   });
+
+  it("PWA マニフェストと HTML を no-store で配信し、build-id.txt があれば /health に buildId を含める", async () => {
+    await writeFile(join(staticDir, "manifest.webmanifest"), JSON.stringify({ name: "Tailii", display: "standalone" }));
+    await writeFile(join(staticDir, "build-id.txt"), "0.2.1-deadbeef\n");
+    const { port } = await start();
+
+    const health = await getResponse(port, "/health");
+    expect(health.status).toBe(200);
+    expect(JSON.parse(health.body)).toEqual({
+      ok: true,
+      wsPath: "/ws",
+      version: "test-version",
+      buildId: "0.2.1-deadbeef",
+    });
+
+    const manifest = await getResponse(port, "/manifest.webmanifest");
+    expect(manifest.status).toBe(200);
+    expect(manifest.headers["content-type"]).toBe("application/manifest+json; charset=utf-8");
+    expect(manifest.headers["cache-control"]).toBe("no-cache, no-store, must-revalidate");
+
+    const html = await getResponse(port, "/sessions/current");
+    expect(html.status).toBe(200);
+    expect(html.headers["cache-control"]).toBe("no-cache, no-store, must-revalidate");
+
+    const asset = await getResponse(port, "/assets/main.js");
+    expect(asset.status).toBe(200);
+    expect(asset.headers["cache-control"]).toBe("public, max-age=31536000, immutable");
+  });
 });

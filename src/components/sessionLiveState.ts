@@ -3,6 +3,7 @@ import type { SessionRecovery } from "../domain/sessionFilters";
 import { t } from "../i18n/locale";
 import type { ApiAgentStatus } from "../protocol/apiAgentWire";
 import type { AppStore } from "../stores/appStore";
+import type { ChatLiveActivity } from "../stores/chatStore";
 import type { ApiIconName } from "./ApiIcon";
 import { recoveryLabels } from "./sessionRecovery";
 
@@ -59,6 +60,57 @@ export function terminalLiveState(context: LiveContext, terminal: {
   if (!context.fresh) return unavailableState(context);
   if (terminal.error) return { label: t("エラー", "Error"), icon: "alert-triangle", tone: "issue" };
   return { label: t("端末", "Terminal"), icon: "terminal-2", tone: "idle" };
+}
+
+export function formatLiveElapsed(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1_000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `${min}m ${rem}s`;
+}
+
+export function activityLiveDisplay(
+  context: LiveContext,
+  activity: ChatLiveActivity | undefined,
+  opts: { busy: boolean; runningTaskLabel?: string; runningTaskCount?: number; nowMs: number; error?: string },
+): { state: LiveState; detail?: string; metrics?: string } {
+  if (!context.ready || context.recovery) return { state: unavailableState(context) };
+  if (context.waiting) return { state: waitingState(context.waiting) };
+  const working = Boolean(activity?.active || opts.busy);
+  if (working) {
+    const phase = activity?.phase ?? "thinking";
+    const state: LiveState = phase === "responding"
+      ? { label: t("応答中", "Responding"), icon: "messages", tone: "working" }
+      : phase === "tool"
+        ? { label: t("ツール実行中", "Running tool"), icon: "code", tone: "working" }
+        : { label: t("思考中", "Thinking"), icon: "brain", tone: "working" };
+
+    const detail = opts.runningTaskLabel
+      ? (opts.runningTaskCount && opts.runningTaskCount > 1
+        ? t(`${opts.runningTaskLabel} ほか${opts.runningTaskCount - 1}件`, `${opts.runningTaskLabel} +${opts.runningTaskCount - 1}`)
+        : opts.runningTaskLabel)
+      : activity?.lastToolLabel;
+
+    const metricParts: string[] = [];
+    if (activity?.startedAt !== undefined) {
+      metricParts.push(formatLiveElapsed(opts.nowMs - activity.startedAt));
+    }
+    if (activity && activity.toolCount > 0) {
+      metricParts.push(t(`ツール ${activity.toolCount}件`, `${activity.toolCount} ${activity.toolCount === 1 ? "tool" : "tools"}`));
+    }
+    if (activity?.lastEventAt !== undefined) {
+      const idleSec = Math.max(0, Math.floor((opts.nowMs - activity.lastEventAt) / 1_000));
+      if (idleSec >= 5) {
+        metricParts.push(t(`最終更新 ${formatLiveElapsed(idleSec * 1_000)}前`, `last update ${formatLiveElapsed(idleSec * 1_000)} ago`));
+      } else if (activity.toolCount > 0 || phase !== "thinking") {
+        metricParts.push(t("進行中", "active"));
+      }
+    }
+    return { state, detail, metrics: metricParts.length > 0 ? metricParts.join(" · ") : undefined };
+  }
+  if (opts.error) return { state: { label: t("エラー", "Error"), icon: "alert-triangle", tone: "issue" } };
+  return { state: { label: t("待機中", "Idle"), icon: "terminal-2", tone: "idle" } };
 }
 
 export function sdkLiveState(context: LiveContext,

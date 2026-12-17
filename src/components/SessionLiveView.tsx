@@ -1,12 +1,20 @@
 import { Show } from "@solidjs/web";
-import { createMemo } from "solid-js";
+import { createEffect, createMemo, createSignal } from "solid-js";
 import { apiAgentOutcome, formatApiAgentUsd } from "../domain/apiAgent";
 import { paneProgress } from "../domain/panePreview";
 import type { SessionListItem } from "../domain/sessionFilters";
 import { locale, t } from "../i18n/locale";
 import type { AppStore } from "../stores/appStore";
 import { ApiIcon } from "./ApiIcon";
-import { hasFreshLiveState, sdkLiveState, terminalLiveState, type LiveContext, type LiveState, type LiveWaiting } from "./sessionLiveState";
+import {
+  activityLiveDisplay,
+  hasFreshLiveState,
+  sdkLiveState,
+  terminalLiveState,
+  type LiveContext,
+  type LiveState,
+  type LiveWaiting,
+} from "./sessionLiveState";
 import "./sessionLiveView.css";
 
 function LiveIndicator(props: { state: LiveState; detail?: string; metrics?: string; cached?: string }) {
@@ -30,6 +38,7 @@ function LiveIndicator(props: { state: LiveState; detail?: string; metrics?: str
 export function createSessionLiveDisplay(chat: AppStore["chat"], view: () => {
   item: SessionListItem; ready: boolean; demo: boolean; pendingKind?: LiveWaiting;
 }) {
+  const [tickNow, setTickNow] = createSignal(Date.now());
   const snapshot = createMemo(() => {
     const frame = chat.preview();
     if (frame) return frame;
@@ -38,39 +47,78 @@ export function createSessionLiveDisplay(chat: AppStore["chat"], view: () => {
       seq: 0, text: item.snippet, active: item.busy, mode: item.agent === "codex" ? "codex_terminal" : undefined } as const;
   });
   const progress = createMemo(() => { const frame = snapshot(); return frame ? paneProgress(frame) : undefined; });
+  const usesActivityFallback = () => !view().item.api && !snapshot();
   const context = createMemo((): LiveContext => {
     const { item, ready, demo, pendingKind } = view();
     return {
       ready,
-      fresh: item.api ? chat.apiStatusFresh() : demo || chat.previewFresh(),
+      fresh: item.api ? chat.apiStatusFresh() : demo || chat.previewFresh() || chat.liveActivity().active || item.busy,
       link: chat.link(),
       switchingRoute: chat.switchingRoute(),
       recovery: item.recovery,
       waiting: chat.approvals().length > 0 ? "approval" : chat.question() ? "question" : pendingKind ?? item.pendingKind,
     };
   });
+  const runningWorkflow = createMemo(() => {
+    const running = chat.workflow.allNodes().filter(node => node.status === "running");
+    if (running.length === 0) return undefined;
+    const latest = running[running.length - 1]!;
+    return { label: latest.label || latest.agentType, count: running.length };
+  });
+  const activityDisplay = createMemo(() => {
+    const { item } = view();
+    const task = runningWorkflow();
+    return activityLiveDisplay(context(), chat.liveActivity(), {
+      busy: item.busy,
+      runningTaskLabel: task?.label,
+      runningTaskCount: task?.count,
+      nowMs: tickNow(),
+      error: item.error,
+    });
+  });
   const fresh = () => hasFreshLiveState(context());
   const state = createMemo(() => {
     const { item } = view();
     if (item.api) return sdkLiveState(context(), chat.apiStatus());
+    if (usesActivityFallback()) return activityDisplay().state;
     return terminalLiveState(context(), { active: snapshot()?.active, busy: item.busy, title: progress()?.title, error: item.error });
+  }, {
+    equals: (prev, next) => prev.label === next.label && prev.icon === next.icon
+      && prev.tone === next.tone && prev.waitingKind === next.waitingKind,
   });
-  return { fresh, progress, state };
+  const detail = () => usesActivityFallback() ? activityDisplay().detail : (fresh() ? progress()?.details[0] : undefined);
+  const metrics = () => usesActivityFallback() ? activityDisplay().metrics : (fresh() ? progress()?.metrics.join(" · ") : undefined);
+
+  createEffect(
+    () => usesActivityFallback() && state().tone === "working",
+    (ticking) => {
+      if (!ticking) return;
+      setTickNow(Date.now());
+      const interval = setInterval(() => setTickNow(Date.now()), 1_000);
+      return () => clearInterval(interval);
+    },
+  );
+
+  return { fresh, progress, state, detail, metrics };
 }
 
 export function SessionLiveView(props: {
   chat: AppStore["chat"]; api: boolean; demo: boolean; terminalText: string; display: ReturnType<typeof createSessionLiveDisplay>;
 }) {
   const chat = props.chat;
-  const { fresh, progress, state } = props.display;
+  const { fresh, state, detail, metrics } = props.display;
   return <Show when={props.api} fallback={
     <section class="chat-live chat-live--terminal" data-tone={state().tone} aria-label={t("端末のライブ表示", "Live terminal status")}>
       <span class="visually-hidden" role="status">{state().label}</span>
-      <Show when={props.terminalText.trim()} fallback={<div class="chat-live-strip"><LiveIndicator state={state()} /></div>}>
+      <Show when={props.terminalText.trim()} fallback={
+        <div class="chat-live-strip">
+          <LiveIndicator state={state()} metrics={metrics()} detail={detail()} />
+        </div>
+      }>
         <details class="chat-live-terminal">
           <summary class="chat-live-strip" title={t("端末の詳細", "Terminal details")}>
-            <LiveIndicator state={state()} metrics={fresh() ? progress()?.metrics.join(" · ") : undefined}
-              detail={fresh() ? progress()?.details[0] : undefined} cached={!fresh() ? t("前回の端末", "Last terminal") : undefined} />
+            <LiveIndicator state={state()} metrics={metrics()} detail={detail()}
+              cached={!fresh() ? t("前回の端末", "Last terminal") : undefined} />
             <span class="visually-hidden">{t("端末の詳細", "Terminal details")}</span>
             <ApiIcon name="chevron-down" size={16} class="chat-live-expander" />
           </summary>

@@ -6,6 +6,7 @@ import { t } from "../i18n/locale";
 import type { FileEntry } from "../protocol/workspaceWire";
 import type { WsClient } from "../protocol/wsClient";
 import { fetchHostFileBlob } from "./imagePreviewStore";
+import { getSharedPwaDataCache, type PwaDataCache } from "./pwaDataCache";
 
 export const MAX_FILE_BROWSER_TABS = 3;
 
@@ -58,11 +59,19 @@ const DEMO_FILES: Record<string, FileEntry[]> = {
   ],
 };
 
+export interface FileBrowserOptions {
+  endpoint?: () => string;
+  cache?: PwaDataCache;
+}
+
 export function createFileBrowserStore(
   socket: () => WsClient | undefined,
   version: () => number,
   isDemo: () => boolean,
+  options: FileBrowserOptions = {},
 ) {
+  const cache = options.cache ?? getSharedPwaDataCache();
+  const cacheEndpoint = () => options.endpoint?.() ?? "";
   const [tabs, setTabs] = createSignal<FileBrowserTab[]>([]);
   const [activeTabId, setActiveTabId] = createSignal<string>();
   const [presented, setPresented] = createSignal(false);
@@ -147,10 +156,31 @@ export function createFileBrowserStore(
     }
   }
 
-  async function loadFile(tabId: string, filePath: string, line?: number, isSymlink = false): Promise<void> {
+  function knownEntryMeta(tab: FileBrowserTab | undefined, path: string): { mtimeMs: number; size: number } | undefined {
+    if (!tab) return undefined;
+    for (const entry of tab.entries) {
+      if (entry.kind === "dir") continue;
+      if (normalizeHostPath(joinHostPath(tab.currentPath, entry.name)) === path) {
+        return { mtimeMs: entry.mtimeMs, size: entry.size };
+      }
+    }
+    if (tab.searchResults) {
+      for (const entry of tab.searchResults) {
+        if (entry.kind === "dir") continue;
+        if (normalizeHostPath(joinHostPath(tab.rootPath, entry.name)) === path) {
+          return { mtimeMs: entry.mtimeMs, size: entry.size };
+        }
+      }
+    }
+    return undefined;
+  }
+
+  async function loadFile(tabId: string, filePath: string, line?: number, isSymlink = false, forceRefresh = false): Promise<void> {
     const path = normalizeHostPath(filePath);
     const reqSeq = (fileSeqs.get(tabId) ?? 0) + 1;
     fileSeqs.set(tabId, reqSeq);
+    const currentTab = tabs().find(item => item.id === tabId);
+    const meta = !isDemo() && !forceRefresh ? knownEntryMeta(currentTab, path) : undefined;
     patchTab(tabId, tab => ({
       ...tab,
       preview: { path, line, loading: true, rawMarkdown: false, wrapLines: false },
@@ -173,6 +203,33 @@ export function createFileBrowserStore(
       if (fileSeqs.get(tabId) === reqSeq) patchTab(tabId, tab => ({ ...tab, preview }));
       return;
     }
+    const ep = cacheEndpoint();
+    if (!forceRefresh && cache.enabled && ep && ep !== "demo" && meta && meta.mtimeMs > 0) {
+      const cached = await cache.loadFile(ep, path, meta.mtimeMs, meta.size);
+      if (fileSeqs.get(tabId) !== reqSeq) return;
+      if (cached) {
+        const imageUrl = cached.kind === "image" && cached.imageBase64
+          ? decodeBase64ImageUrl(cached.imageBase64, cached.imageFormat ? `image/${cached.imageFormat}` : undefined)
+          : undefined;
+        patchTab(tabId, tab => tab.preview?.path !== path ? tab : {
+          ...tab,
+          preview: {
+            path,
+            line,
+            kind: cached.kind,
+            size: cached.size,
+            mtimeMs: cached.mtimeMs,
+            content: cached.content,
+            truncated: cached.truncated,
+            imageUrl,
+            loading: false,
+            rawMarkdown: tab.preview.rawMarkdown,
+            wrapLines: tab.preview.wrapLines,
+          },
+        });
+        return;
+      }
+    }
     const client = socket();
     if (!client) {
       patchTab(tabId, tab => ({
@@ -191,6 +248,20 @@ export function createFileBrowserStore(
       if (isSymlink && reply.kind === "error" && reply.error && /directory|ディレクトリ|ファイルでは/.test(reply.error)) {
         await loadDirectory(tabId, path);
         return;
+      }
+      if ((reply.kind === "text" || reply.kind === "image")
+        && reply.mtimeMs !== undefined && reply.size !== undefined
+        && cache.enabled && ep && ep !== "demo") {
+        void cache.saveFile(ep, {
+          path,
+          kind: reply.kind,
+          size: reply.size,
+          mtimeMs: reply.mtimeMs,
+          content: reply.content,
+          truncated: reply.truncated,
+          imageBase64: reply.imageBase64,
+          imageFormat: reply.imageFormat,
+        });
       }
       const imageUrl = reply.kind === "image" && reply.imageBase64
         ? decodeBase64ImageUrl(reply.imageBase64, reply.imageFormat ? `image/${reply.imageFormat}` : undefined)

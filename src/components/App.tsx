@@ -113,8 +113,9 @@ export function App(props: { store: AppStore }) {
       return "";
     }
   };
+  const previewEndpoint = () => store.demo() ? "demo" : store.wsUrl();
   const imageTool = createLazyPreview(loadImagePreview, module => module.createImagePreviewStore(wsSocket, wireVersion, store.demo));
-  const fileTool = createLazyPreview(loadFileBrowser, module => module.createFileBrowserStore(wsSocket, wireVersion, store.demo));
+  const fileTool = createLazyPreview(loadFileBrowser, module => module.createFileBrowserStore(wsSocket, wireVersion, store.demo, { endpoint: previewEndpoint }));
   const gitTool = createLazyPreview(loadGitDiff, module => module.createGitDiffStore(wsSocket, wireVersion, store.demo));
   const mediaTool = createLazyPreview(loadMediaPlayer, module => module.createMediaPlayerStore(wsSocket, wireVersion, store.demo, resolveHttpBase));
   const webTool = createLazyPreview(loadWebPreview, module => module.createWebPreviewStore(wsSocket, wireVersion, store.demo, resolveHttpBase));
@@ -124,7 +125,6 @@ export function App(props: { store: AppStore }) {
   const mediaPlayer = mediaTool.current;
   const webPreview = webTool.current;
   const minimize = createMinimizeStore();
-  const previewEndpoint = () => store.demo() ? "demo" : store.wsUrl();
   // 読み込み待ちに別の要求を出したり会話を離れたりしたら、古い要求は表示しない。
   const {
     failure: previewLoadFailure, dismissFailure: dismissPreviewLoadFailure,
@@ -686,7 +686,7 @@ export function App(props: { store: AppStore }) {
                 <h2>{t("会話を選択", "Select a session")}</h2>
               </div>
             }>
-              {(item) => <Show when={item().key} keyed>{(key) => <SessionDetailSheet
+              {(item) => <Show when={store.detailToken() || item().key} keyed>{(_token) => <SessionDetailSheet
                 item={item()}
                 inPane={split}
                 store={store}
@@ -694,23 +694,23 @@ export function App(props: { store: AppStore }) {
                 onAudioSfx={(id) => { void audio.playSfx(id); }}
                 onAudioEvent={(event) => { void audio.notifyEvent(event); }}
                 onClose={() => {
-                  if (store.detail()?.key === key) detailHistory.close();
+                  if (store.detail()?.key === item().key) detailHistory.close();
                 }}
                 onOpenOverlay={invalidatePreviewRequests}
                 onOpenDirectApi={(draft, opener) => openDirectApi({ opener, draft,
                   provider: item().agent === "codex" ? "openai" : "claude", sourceTitle: item().title })}
                 previewAlert={previewAlert("conversation")}
-                onOpenImages={(items, idx, tabId) => openImages(conversationPreviewScope(key), items, idx, tabId)}
+                onOpenImages={(items, idx, tabId) => openImages(conversationPreviewScope(item().key), items, idx, tabId)}
                 onOpenFile={(path, line) => {
                   const cwd = item().cwd;
                   fileTool.open(file => {
                     minimize.removeKind("files");
                     file.open(cwd || "/", path === cwd ? { path } : { file: path, line });
-                  }, ...previewIntent(conversationPreviewScope(key)));
+                  }, ...previewIntent(conversationPreviewScope(item().key)));
                 }}
-                onOpenDiff={(cwd) => gitTool.open(git => git.open(cwd), ...previewIntent(conversationPreviewScope(key)))}
-                onOpenMedia={(path) => openMedia(conversationPreviewScope(key), path)}
-                onOpenWebPreview={(target, kind) => openWeb(conversationPreviewScope(key), target, kind)}
+                onOpenDiff={(cwd) => gitTool.open(git => git.open(cwd), ...previewIntent(conversationPreviewScope(item().key)))}
+                onOpenMedia={(path) => openMedia(conversationPreviewScope(item().key), path)}
+                onOpenWebPreview={(target, kind) => openWeb(conversationPreviewScope(item().key), target, kind)}
                 insertPathRef={fn => { insertPathToChat = fn; }}
               />}</Show>}
             </Show>

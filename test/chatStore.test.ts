@@ -694,4 +694,112 @@ describe("会話のライブ表示", () => {
       expect(store.chat.apiRestore()?.token).toBe(restoreTokenBefore);
     } finally { store.dispose(); }
   });
+
+  it("初回全履歴再送中は historyLoading で隠し、pc:history-done で一括公開する", async () => {
+    const { store, socket } = setup();
+    try {
+      const row = item("agy-chat", "agy");
+      store.openDetail(row);
+      const attach = await reachAttach(socket, row);
+      socket.deliver(stopList(attach.id, row));
+      await Promise.resolve();
+      socket.deliver(line("pc:history-begin", ""));
+      socket.deliver(line("old-1", "古い発言"));
+      socket.deliver(line("old-2", "最新の返信"));
+      expect(store.chat.historyLoading()).toBe(true);
+      expect(store.chat.rows()).toEqual([]);
+
+      socket.deliver(line("pc:history-done", "1700000000000"));
+      expect(store.chat.historyLoading()).toBe(false);
+      expect(store.chat.rows().map(r => r.kind === "text" && r.text)).toEqual(["古い発言", "最新の返信"]);
+    } finally { store.dispose(); }
+  });
+
+  it("anchorMissing 時は次のホスト由来行へアンカーを飛ばして遡り読み込みを継続する", async () => {
+    const { store, socket } = setup();
+    try {
+      const row = item("skip-anchor");
+      store.openDetail(row);
+      const attach = await reachAttach(socket, row, [
+        JSON.stringify(line("missing-id", "合成行")),
+        JSON.stringify(line("valid-id", "有効行")),
+      ], true);
+      socket.deliver(stopList(attach.id, row));
+      await Promise.resolve();
+
+      const loading = store.chat.older();
+      const firstReq = socket.last("history_page_request");
+      expect(firstReq).toMatchObject({ beforeStreamId: "missing-id", limit: 48 });
+      socket.deliver({ type: "history_page_response", v: 2, id: firstReq.id, lines: [], hasMore: false, hostNowMs: 12_000, anchorMissing: true });
+      await vi.waitFor(() => expect(socket.last("history_page_request").beforeStreamId).toBe("valid-id"));
+      const secondReq = socket.last("history_page_request");
+      socket.deliver({
+        type: "history_page_response", v: 2, id: secondReq.id,
+        lines: [JSON.stringify(line("earlier-id", "さらに過去"))], hasMore: false, hostNowMs: 12_000,
+      });
+      await loading;
+      expect(store.chat.rows().map(r => r.kind === "text" && r.text)).toEqual(["さらに過去", "合成行", "有効行"]);
+      expect(store.chat.error()).toBeUndefined();
+    } finally { store.dispose(); }
+  });
+
+  it("agy の作業中に処理状態・ツール実行・応答ストリームで liveActivity が更新される", async () => {
+    const { store, socket } = setup();
+    try {
+      const row = item("agy-live", "agy");
+      store.openDetail(row);
+      const attach = await reachAttach(socket, row);
+      socket.deliver(stopList(attach.id, row));
+      await Promise.resolve();
+
+      socket.deliver({ type: "session_processing_state", v: 2, session: "agy-live", active: true });
+      expect(store.chat.liveActivity()).toMatchObject({ active: true, phase: "thinking", toolCount: 0 });
+
+      socket.deliver({ type: "tool_activity", v: 2, activity: { id: "t1", name: "run_command", label: "npm test" } });
+      expect(store.chat.liveActivity()).toMatchObject({ active: true, phase: "tool", lastToolLabel: "npm test", toolCount: 1 });
+
+      socket.deliver(line("stream-1", "確認中…", false));
+      expect(store.chat.liveActivity()).toMatchObject({ active: true, phase: "responding", toolCount: 1 });
+
+      socket.deliver({ type: "session_processing_state", v: 2, session: "agy-live", active: false });
+      expect(store.chat.liveActivity()).toMatchObject({ active: false, toolCount: 0 });
+    } finally { store.dispose(); }
+  });
+
+  it("新規会話の仮キーから正式 ID とタイトルへ自動更新されても詳細トークンを維持する", async () => {
+    const { store, socket } = setup();
+    try {
+      const provisional: SessionListItem = {
+        ...item("web-new-1"),
+        key: sessionKey("claude", "web-new-1"),
+        sessionId: "web-new-1",
+        sessionName: "web-new-1",
+        title: "新しい会話",
+      };
+      store.registerNewSession(provisional);
+      store.openDetail(provisional);
+      const tokenBefore = store.detailToken();
+      expect(store.detail()?.title).toBe("新しい会話");
+
+      const listReq = socket.last("claude_session_list_request");
+      socket.deliver({
+        type: "claude_session_list_response",
+        v: 2,
+        id: listReq.id,
+        liveSessionsResolved: true,
+        claudeSessions: [{
+          sessionId: "real-uuid-1",
+          cwd: "/work",
+          title: "自動生成された会話タイトル",
+          hasProviderTitle: true,
+          agent: "claude",
+          liveSessionName: "web-new-1",
+        }],
+      });
+      await Promise.resolve();
+      expect(store.detail()?.sessionId).toBe("real-uuid-1");
+      expect(store.detail()?.title).toBe("自動生成された会話タイトル");
+      expect(store.detailToken()).toBe(tokenBefore);
+    } finally { store.dispose(); }
+  });
 });

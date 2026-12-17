@@ -10,6 +10,7 @@ const ROUTE_STORAGE_KEY = "tailii.web.preview.routeViaHost";
 export interface WebPreviewEntry {
   id: string;
   label: string;
+  hasTitle?: boolean;
   target: string;
   kind: "url" | "html";
   routeViaHost: boolean;
@@ -38,6 +39,17 @@ export function isLoopbackUrl(raw: string): boolean {
     return h === "localhost" || h.endsWith(".localhost") || h === "127.0.0.1" || h === "::1" || h.startsWith("127.");
   } catch {
     return false;
+  }
+}
+
+export function loopbackPortOf(raw: string): number | undefined {
+  if (!isLoopbackUrl(raw)) return undefined;
+  try {
+    const u = new URL(raw);
+    const port = u.port ? Number(u.port) : (u.protocol === "https:" ? 443 : 80);
+    return Number.isInteger(port) && port > 0 ? port : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -177,7 +189,7 @@ export function createWebPreviewStore(
         externalUrl: safeExternal,
         tunnelToken,
         previewId,
-        label: kind === "html" ? basenameFromPath(target) : (reply.label || cur.label),
+        label: kind === "html" ? basenameFromPath(target) : (cur.hasTitle ? cur.label : (reply.label || cur.label)),
       });
     } catch (error) {
       releaseHandles(previewId, tunnelToken);
@@ -190,12 +202,23 @@ export function createWebPreviewStore(
     }
   }
 
-  function open(target: string, kind: "url" | "html" = "url"): void {
+  function serverTitleForUrl(url: string): string | undefined {
+    const port = loopbackPortOf(url);
+    if (port === undefined) return undefined;
+    const matched = servers().find(item => item.port === port && item.title?.trim());
+    return matched?.title?.trim() || undefined;
+  }
+
+  function open(target: string, kind: "url" | "html" = "url", preferredTitle?: string): void {
     const normalized = kind === "url" ? normalizeInputUrl(target) : target.trim();
     if (!normalized) return;
+    const explicitTitle = preferredTitle?.trim() || (kind === "url" ? serverTitleForUrl(normalized) : undefined);
     const viaHost = routeViaHost();
     const existing = previews().find(item => item.target === normalized && item.kind === kind);
     if (existing) {
+      if (explicitTitle && existing.label !== explicitTitle) {
+        patchPreview(existing.id, cur => ({ ...cur, label: explicitTitle, hasTitle: true }));
+      }
       setSelectedId(existing.id);
       setPresented(true);
       if (existing.phase === "error") {
@@ -206,15 +229,15 @@ export function createWebPreviewStore(
       return;
     }
     const id = `wp-${++seq}`;
-    let label = kind === "html" ? basenameFromPath(normalized) : normalized;
-    if (kind === "url") {
+    let label = explicitTitle || (kind === "html" ? basenameFromPath(normalized) : normalized);
+    if (!explicitTitle && kind === "url") {
       try {
         const u = new URL(normalized);
         label = u.host + (u.pathname !== "/" ? u.pathname : "");
       } catch {}
     }
     const entry: WebPreviewEntry = {
-      id, label, target: normalized, kind, routeViaHost: viaHost, phase: "loading", reloadKey: 0, generation: 1,
+      id, label, hasTitle: !!explicitTitle, target: normalized, kind, routeViaHost: viaHost, phase: "loading", reloadKey: 0, generation: 1,
     };
     const current = previews();
     const next = [...current, entry];
@@ -298,7 +321,23 @@ export function createWebPreviewStore(
         { accept: msg => msg.type === "serve_list_response" },
       );
       if (reqSeq !== serverSeq) return;
-      if (reply.type === "serve_list_response") setServers(reply.servers);
+      if (reply.type === "serve_list_response") {
+        setServers(reply.servers);
+        const titleByPort = new Map<number, string>();
+        for (const server of reply.servers) {
+          const title = server.title?.trim();
+          if (title) titleByPort.set(server.port, title);
+        }
+        if (titleByPort.size > 0) {
+          setPreviews(list => list.map(entry => {
+            if (entry.kind !== "url") return entry;
+            const port = loopbackPortOf(entry.target);
+            const title = port !== undefined ? titleByPort.get(port) : undefined;
+            if (!title || entry.label === title) return entry;
+            return { ...entry, label: title, hasTitle: true };
+          }));
+        }
+      }
     } catch (error) {
       if (reqSeq !== serverSeq) return;
       setServerError(error instanceof Error ? error.message : t("サーバー一覧を取得できませんでした。", "Could not fetch server list."));

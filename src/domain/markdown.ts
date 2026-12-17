@@ -668,3 +668,29 @@ export function parseMarkdown(
 
   return blocks;
 }
+
+const MARKDOWN_CACHE_LIMIT = 160;
+const MARKDOWN_CACHE_MAX_CHARS = 65_536;
+const markdownCache = new Map<string, readonly MarkdownBlock[]>();
+
+/**
+ * 確定済みメッセージ向けの LRU キャッシュ付き Markdown パース。
+ * 会話の行き来やスクロール窓の再描画で同じ本文を毎回再パースしない。
+ */
+export function parseMarkdownCached(source: string): readonly MarkdownBlock[] {
+  if (!source) return [];
+  if (source.length > MARKDOWN_CACHE_MAX_CHARS) return parseMarkdown(source);
+  const hit = markdownCache.get(source);
+  if (hit) {
+    markdownCache.delete(source);
+    markdownCache.set(source, hit);
+    return hit;
+  }
+  const parsed = parseMarkdown(source);
+  markdownCache.set(source, parsed);
+  if (markdownCache.size > MARKDOWN_CACHE_LIMIT) {
+    const oldest = markdownCache.keys().next().value;
+    if (oldest !== undefined) markdownCache.delete(oldest);
+  }
+  return parsed;
+}

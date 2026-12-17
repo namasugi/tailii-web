@@ -151,7 +151,47 @@ export class ChatTimeline {
     return anchor;
   }
 
+  /**
+   * 古いページ要求の終端に使う、このタイムラインで最も古いホスト由来行のアンカーを返す。
+   * `skipKeys` に含まれる解決不能なアンカー（live 由来・合成行など）は読み飛ばす。
+   */
+  oldestAnchor(skipKeys?: ReadonlySet<string>): Anchor | undefined {
+    for (const row of this.rows.values()) {
+      if (row.kind === "text") {
+        if (!row.text) continue;
+        if (skipKeys?.has(`s:${row.id}`)) continue;
+        return { beforeStreamId: row.id };
+      }
+      if (row.kind === "tool") {
+        if (skipKeys?.has(`t:${row.id}`)) continue;
+        return { beforeToolId: row.id };
+      }
+    }
+    return undefined;
+  }
+
   resetPartialStreams(): void {
     for (const [key, row] of this.rows) if (row.kind === "text" && !row.eof) this.rows.delete(key);
+  }
+
+  /** 永続キャッシュから確定済みの行を復元する。既存の行はクリアされる。 */
+  restoreRows(rows: readonly ChatRow[]): void {
+    this.rows.clear();
+    this.aliases.clear();
+    this.reviewEchoes.clear();
+    this.reviewCount = 0;
+    for (const row of rows) {
+      if (row.kind === "text") {
+        if (!row.text || !row.eof) continue;
+        this.rows.set(`text:${row.id}`, row);
+      } else if (row.kind === "tool") {
+        this.rows.set(`tool:${row.id}`, row);
+      } else if (row.kind === "image") {
+        this.rows.set(`image:${row.id}`, row);
+      } else if (row.kind === "review") {
+        this.reviewCount++;
+        this.rows.set(row.id, row);
+      }
+    }
   }
 }

@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { Dynamic, For, Match, Show, Switch } from "@solidjs/web";
-import { parseMarkdown, type MarkdownBlock, type MarkdownInline } from "../domain/markdown";
+import { parseMarkdown, parseMarkdownCached, type MarkdownBlock, type MarkdownInline } from "../domain/markdown";
 import { t } from "../i18n/locale";
 import { ApiIcon } from "./ApiIcon";
 import "./markdownContent.css";
@@ -245,37 +245,65 @@ function BlockList(props: {
   );
 }
 
+const STREAMING_PARSE_INTERVAL_MS = 65;
+
 export function MarkdownContent(props: MarkdownContentProps) {
   const [renderedText, setRenderedText] = createSignal(props.text);
+  let throttleTimer: ReturnType<typeof setTimeout> | undefined;
   let rafId: number | undefined;
+  let lastRenderAt = 0;
+
+  function clearScheduled(): void {
+    if (throttleTimer !== undefined) {
+      clearTimeout(throttleTimer);
+      throttleTimer = undefined;
+    }
+    if (rafId !== undefined) {
+      cancelAnimationFrame(rafId);
+      rafId = undefined;
+    }
+  }
+
+  function flushNow(): void {
+    lastRenderAt = Date.now();
+    setRenderedText(props.text);
+  }
 
   createEffect(
     () => ({ text: props.text, streaming: Boolean(props.streaming) }),
     ({ text, streaming }) => {
       if (!streaming || typeof requestAnimationFrame !== "function") {
-        if (rafId !== undefined) {
-          cancelAnimationFrame(rafId);
-          rafId = undefined;
-        }
+        clearScheduled();
+        lastRenderAt = Date.now();
         setRenderedText(text);
         return;
       }
-      if (rafId !== undefined) return;
-      rafId = requestAnimationFrame(() => {
-        rafId = undefined;
-        setRenderedText(props.text);
-      });
+      if (throttleTimer !== undefined || rafId !== undefined) return;
+      const elapsed = Date.now() - lastRenderAt;
+      const wait = Math.max(0, STREAMING_PARSE_INTERVAL_MS - elapsed);
+      if (wait === 0) {
+        rafId = requestAnimationFrame(() => {
+          rafId = undefined;
+          flushNow();
+        });
+      } else {
+        throttleTimer = setTimeout(() => {
+          throttleTimer = undefined;
+          rafId = requestAnimationFrame(() => {
+            rafId = undefined;
+            flushNow();
+          });
+        }, wait);
+      }
     },
   );
 
-  onCleanup(() => {
-    if (rafId !== undefined) {
-      cancelAnimationFrame(rafId);
-      rafId = undefined;
-    }
-  });
+  onCleanup(clearScheduled);
 
-  const blocks = createMemo(() => parseMarkdown(renderedText()));
+  const blocks = createMemo(() => {
+    const text = renderedText();
+    return props.streaming ? parseMarkdown(text) : parseMarkdownCached(text);
+  });
   return (
     <div class="md-body">
       <Show when={blocks().length > 0} fallback={

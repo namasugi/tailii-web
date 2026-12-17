@@ -1,6 +1,7 @@
-import { createEffect, createSignal, onCleanup } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { For, Portal, Show } from "@solidjs/web";
 import { t } from "../i18n/locale";
+import type { ServeProcessInfo } from "../protocol/workspaceWire";
 import type { WebPreviewStore } from "../stores/webPreviewStore";
 import { ApiIcon } from "./ApiIcon";
 import { registerTopLayerDialog, unregisterTopLayerDialog } from "./Sheet";
@@ -102,6 +103,52 @@ export function WebPreviewOverlay(props: WebPreviewOverlayProps) {
     const idx = list.findIndex(item => item.id === selected()?.id);
     return idx >= 0 ? `${idx + 1}/${list.length}` : undefined;
   };
+
+  const groupedServers = createMemo(() => {
+    const all = props.store.servers();
+    const project: ServeProcessInfo[] = [];
+    const others: ServeProcessInfo[] = [];
+    for (const server of all) {
+      if (isWithinProject(server.cwd, props.projectCwd)) project.push(server);
+      else others.push(server);
+    }
+    return { project, others };
+  });
+
+  function renderServerRow(server: ServeProcessInfo, inProject: boolean) {
+    const title = server.title?.trim();
+    return (
+      <li class="wp-server-row" data-project={inProject ? "true" : undefined}>
+        <button type="button" class="wp-server-open" onClick={() => {
+          setShowServers(false);
+          const url = `http://127.0.0.1:${server.port}/`;
+          setUrlInput(url);
+          props.store.open(url, "url", title);
+        }}>
+          <Show when={title}>
+            <strong class="wp-server-title">{title}</strong>
+          </Show>
+          <span class="wp-server-meta">
+            <span class="wp-server-port mono" data-secondary={title ? "true" : undefined}>
+              <i class="wp-live-dot" aria-hidden="true" />
+              localhost:{server.port}
+            </span>
+            <Show when={server.command}>
+              <span class="wp-server-cmd mono">{server.command}</span>
+            </Show>
+          </span>
+          <Show when={server.commandLine && server.commandLine !== server.command}>
+            <small class="wp-server-cmdline mono muted">{server.commandLine}</small>
+          </Show>
+          <Show when={server.cwd}><small class="mono muted">{server.cwd}</small></Show>
+        </button>
+        <button type="button" class="icon-button wp-server-stop" aria-label={t("停止", "Stop")} title={t("停止", "Stop")}
+          onClick={() => void props.store.stopServer(server.pid, server.port)}>
+          <ApiIcon name="player-stop" size={16} />
+        </button>
+      </li>
+    );
+  }
 
   return (
     <Show when={visible() || hasAny()}>
@@ -237,31 +284,24 @@ export function WebPreviewOverlay(props: WebPreviewOverlayProps) {
                 </div>
                 <Show when={props.store.serverError()}>{err => <p class="error-message">{err()}</p>}</Show>
                 <Show when={props.store.loadingServers()} fallback={
-                  <ul class="wp-server-list">
-                    <For each={props.store.servers()} fallback={<li class="empty-state">{t("サーバーなし", "No servers")}</li>}>
-                      {server => (
-                        <li class="wp-server-row" data-project={isWithinProject(server.cwd, props.projectCwd) ? "true" : undefined}>
-                          <button type="button" class="wp-server-open" onClick={() => {
-                            setShowServers(false);
-                            const url = `http://127.0.0.1:${server.port}/`;
-                            setUrlInput(url);
-                            props.store.open(url, "url");
-                          }}>
-                            <span class="wp-server-port mono">
-                              <i class="wp-live-dot" aria-hidden="true" />
-                              :{server.port}
-                            </span>
-                            <span>{server.title || server.command}</span>
-                            <Show when={server.cwd}><small class="mono muted">{server.cwd}</small></Show>
-                          </button>
-                          <button type="button" class="icon-button wp-server-stop" aria-label={t("停止", "Stop")} title={t("停止", "Stop")}
-                            onClick={() => void props.store.stopServer(server.pid, server.port)}>
-                            <ApiIcon name="player-stop" size={16} />
-                          </button>
-                        </li>
-                      )}
-                    </For>
-                  </ul>
+                  <Show when={props.store.servers().length > 0} fallback={
+                    <ul class="wp-server-list"><li class="empty-state">{t("サーバーなし", "No servers")}</li></ul>
+                  }>
+                    <Show when={groupedServers().project.length > 0}>
+                      <h4 class="wp-server-group-title">{t("この会話のプロジェクト", "This project")}</h4>
+                      <ul class="wp-server-list">
+                        <For each={groupedServers().project}>{server => renderServerRow(server, true)}</For>
+                      </ul>
+                    </Show>
+                    <Show when={groupedServers().others.length > 0}>
+                      <Show when={groupedServers().project.length > 0}>
+                        <h4 class="wp-server-group-title">{t("その他", "Others")}</h4>
+                      </Show>
+                      <ul class="wp-server-list">
+                        <For each={groupedServers().others}>{server => renderServerRow(server, false)}</For>
+                      </ul>
+                    </Show>
+                  </Show>
                 }>
                   <div class="wp-servers-loading" role="status" aria-label={t("読み込み中", "Loading")}><SignalSpinner size={22} /></div>
                 </Show>

@@ -2,13 +2,14 @@
 import { describe, expect, it } from "vitest";
 import { createVersionReloader, type ReloadEnvironment } from "../src/domain/webVersion";
 
-function setUp(options: { clientVersion?: string | undefined; input?: boolean; hidden?: boolean; stored?: string } = {}) {
+function setUp(options: { clientVersion?: string | undefined; clientBuildId?: string | undefined; input?: boolean; hidden?: boolean; stored?: string } = {}) {
   const state = { input: options.input ?? false, hidden: options.hidden ?? false, reloads: 0 };
   const stored = new Map<string, string>(options.stored ? [["tailii.web.reloadedFor", options.stored]] : []);
   const visibility = new Set<() => void>();
   const timers = new Set<() => void>();
   const environment: ReloadEnvironment = {
     clientVersion: "clientVersion" in options ? options.clientVersion : "0.3.0",
+    clientBuildId: options.clientBuildId,
     hasUnsavedInput: () => state.input,
     isHidden: () => state.hidden,
     reload: () => { state.reloads += 1; },
@@ -87,5 +88,19 @@ describe("版の食い違いでの読み込み直し", () => {
     h.fireVisibility();
     expect(h.state.reloads).toBe(0);
     expect(h.watching()).toBe(0);
+  });
+
+  it("同じ version でも buildId が変わっていれば再ビルドとして読み込み直す", () => {
+    const h = setUp({ clientVersion: "0.3.0", clientBuildId: "0.3.0-aaa111" });
+    h.reloader.observe("0.3.0", "0.3.0-aaa111");
+    expect(h.state.reloads).toBe(0);
+
+    h.reloader.observe("0.3.0", "0.3.0-bbb222");
+    expect(h.state.reloads).toBe(1);
+    expect(h.stored.get("tailii.web.reloadedFor")).toBe("0.3.0-bbb222");
+
+    // 同じ buildId への二重リロードは行わない
+    h.reloader.observe("0.3.0", "0.3.0-bbb222");
+    expect(h.state.reloads).toBe(1);
   });
 });

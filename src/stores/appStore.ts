@@ -136,6 +136,16 @@ export function createAppStore(options: StoreOptions = {}) {
   const [filterTabs, setFilterTabs] = createSignal(savedTabs.list());
   const [editingFilterTabId, setEditingFilterTabId] = createSignal<string>();
   const [detail, setDetail] = createSignal<SessionListItem>();
+  const [detailToken, setDetailToken] = createSignal(0);
+  let detailTokenSeq = 0;
+  type TitleWatcher = {
+    agent: SessionListItem["agent"];
+    sessionName?: string;
+    sessionId: string;
+    remaining: number;
+    timer?: ReturnType<typeof setTimeout>;
+  };
+  const titleWatchers = new Map<string, TitleWatcher>();
   const [usage, setUsage] = createSignal<MergedAccountUsage>();
   const [usageLoadingScopes, setLoadingScopes] = createSignal<ReadonlySet<AccountUsageScope>>(new Set<AccountUsageScope>());
   const [usageError, setUsageError] = createSignal<string>();
@@ -162,7 +172,103 @@ export function createAppStore(options: StoreOptions = {}) {
     publishList();
   }, { endpoint: () => endpoint, storage, hostSupports: () => hello()?.reviewCards === 1 }, status => {
     if (demoMode && applyActivity(status)) publishList();
+  }, item => {
+    // 新規会話の初回送信など、正式タイトルがまだ確定していない会話は一覧を自動更新して追う。
+    if (!demoMode && (isPlaceholderTitle(item.title) || item.sessionId === item.sessionName || titleWatchers.has(item.key))) {
+      watchMaterializedTitle(item);
+    }
   });
+
+  function isPlaceholderTitle(title: string | undefined): boolean {
+    const trimmed = title?.trim() ?? "";
+    return !trimmed || trimmed === "新しい会話" || trimmed === "New conversation" || trimmed === "新規";
+  }
+
+  function stopTitleWatcher(key: string): void {
+    const watcher = titleWatchers.get(key);
+    if (!watcher) return;
+    if (watcher.timer !== undefined) clearTimeout(watcher.timer);
+    titleWatchers.delete(key);
+  }
+
+  function stopAllTitleWatchers(): void {
+    for (const watcher of titleWatchers.values()) {
+      if (watcher.timer !== undefined) clearTimeout(watcher.timer);
+    }
+    titleWatchers.clear();
+  }
+
+  function matchesHistoryForWatcher(row: ClaudeSessionInfo, watcher: TitleWatcher): boolean {
+    if ((row.agent ?? "claude") !== watcher.agent) return false;
+    if (row.sessionId === watcher.sessionId) return true;
+    return !!watcher.sessionName && row.liveSessionName === watcher.sessionName;
+  }
+
+  function isTitleResolved(row: ClaudeSessionInfo, watcher: TitleWatcher): boolean {
+    if (row.hasProviderTitle === true) return true;
+    // agy は hasProviderTitle を返さないことがあるため、仮名以外かつ実 ID が確定したら完了とみなす。
+    if (watcher.agent === "agy") {
+      return !isPlaceholderTitle(row.title) && (!watcher.sessionName || row.sessionId !== watcher.sessionName);
+    }
+    return false;
+  }
+
+  function scheduleWatcherPoll(key: string): void {
+    const watcher = titleWatchers.get(key);
+    if (!watcher || !online || !client || demoMode) return;
+    if (watcher.timer !== undefined) clearTimeout(watcher.timer);
+    if (watcher.remaining <= 0) {
+      titleWatchers.delete(key);
+      return;
+    }
+    const socket = client;
+    const epoch = generation;
+    const delay = watcher.agent === "codex" ? 4_000 : 2_500;
+    watcher.timer = setTimeout(() => {
+      const currentWatcher = titleWatchers.get(key);
+      if (!currentWatcher || !currentChannel(socket, epoch)) return;
+      currentWatcher.timer = undefined;
+      currentWatcher.remaining -= 1;
+      void fetchLists(socket, epoch);
+    }, delay);
+  }
+
+  function watchMaterializedTitle(item: SessionListItem): void {
+    if (demoMode || !online || !client) return;
+    const existing = titleWatchers.get(item.key);
+    const maxAttempts = item.agent === "codex" ? 15 : 12;
+    if (existing) {
+      existing.sessionName = item.sessionName ?? existing.sessionName;
+      existing.sessionId = item.sessionId;
+      existing.remaining = Math.max(existing.remaining, maxAttempts);
+      if (existing.timer === undefined) scheduleWatcherPoll(item.key);
+      return;
+    }
+    titleWatchers.set(item.key, {
+      agent: item.agent,
+      sessionName: item.sessionName,
+      sessionId: item.sessionId,
+      remaining: maxAttempts,
+    });
+    scheduleWatcherPoll(item.key);
+  }
+
+  function reconcileTitleWatchers(): void {
+    if (!titleWatchers.size) return;
+    for (const [key, watcher] of [...titleWatchers]) {
+      const matched = history.find(row => matchesHistoryForWatcher(row, watcher));
+      if (matched && isTitleResolved(matched, watcher)) {
+        stopTitleWatcher(key);
+        continue;
+      }
+      if (matched) watcher.sessionId = matched.sessionId;
+      if (watcher.remaining <= 0) {
+        stopTitleWatcher(key);
+      } else if (watcher.timer === undefined) {
+        scheduleWatcherPoll(key);
+      }
+    }
+  }
 
   function showDemoConfirmation() {
     if (demoConfirmation !== "complete") applyActivity(demoConfirmations[demoConfirmation]);
@@ -258,9 +364,13 @@ export function createAppStore(options: StoreOptions = {}) {
     for (const [key, { row, epoch }] of newlyCreated) {
       const index = currentItems.findIndex(item => item.key === key);
       const listed = currentItems[index];
-      if (listed && ((resynced && epoch !== generation) || (listed.sessionName && listed.sessionName === row.sessionName))) {
+      const byRuntime = row.sessionName
+        ? currentItems.find(item => item.sessionName === row.sessionName && item.agent === row.agent)
+        : undefined;
+      if ((listed && ((resynced && epoch !== generation) || (listed.sessionName && listed.sessionName === row.sessionName)))
+        || (byRuntime && byRuntime.key !== key)) {
         newlyCreated.delete(key);
-      } else if (!currentItems.some(item => !!row.sessionName && item.sessionName === row.sessionName)) {
+      } else if (!byRuntime) {
         if (index !== -1) currentItems.splice(index, 1);
         currentItems.unshift({
           ...row, ...activity.status(visibleActivity ? row.sessionName : undefined), recovery: undefined,
@@ -269,15 +379,42 @@ export function createAppStore(options: StoreOptions = {}) {
       }
     }
     currentItems = currentItems.map(withRecoveredWork);
-    const listedSelection = currentItems.find(row => row.key === selected?.key);
-    if (selected) selected = listedSelection ?? withRecoveredWork({
-      ...selected, ...activity.status(visibleActivity ? selected.sessionName : undefined),
-      recovery: undefined, pinned: pins.isPinned(endpoint, selected), unread: false,
-    });
+    const listedSelection = selected
+      ? currentItems.find(row => row.key === selected!.key)
+        ?? (selected.sessionName && selected.sessionId === selected.sessionName
+          ? currentItems.find(row => row.sessionName === selected!.sessionName && row.agent === selected!.agent)
+          : undefined)
+      : undefined;
+    if (selected) {
+      const previousKey = selected.key;
+      if (listedSelection && listedSelection.key !== previousKey) {
+        chat.adoptSessionIdentity(previousKey, listedSelection);
+        unread.setOpenConversation(endpoint, listedSelection.key, currentItems);
+        const watcher = titleWatchers.get(previousKey);
+        if (watcher) {
+          if (watcher.timer !== undefined) {
+            clearTimeout(watcher.timer);
+            watcher.timer = undefined;
+          }
+          titleWatchers.delete(previousKey);
+          stopTitleWatcher(listedSelection.key);
+          watcher.sessionId = listedSelection.sessionId;
+          titleWatchers.set(listedSelection.key, watcher);
+          if (!fresh) scheduleWatcherPoll(listedSelection.key);
+        }
+      }
+      selected = listedSelection ?? withRecoveredWork({
+        ...selected, ...activity.status(visibleActivity ? selected.sessionName : undefined),
+        recovery: undefined, pinned: pins.isPinned(endpoint, selected), unread: false,
+      });
+    }
     setItems(currentItems);
     setDetail(selected);
     projectSearchResults();
-    if (fresh && listedSelection) chat.syncRuntime(listedSelection);
+    if (fresh) {
+      if (listedSelection) chat.syncRuntime(listedSelection);
+      reconcileTitleWatchers();
+    }
   }
 
   function setRecovery(phase?: SessionRecovery): void {
@@ -342,6 +479,7 @@ export function createAppStore(options: StoreOptions = {}) {
     auth.reset();
     clearTimeout(refreshTimer);
     clearInterval(updateTimer);
+    stopAllTitleWatchers();
     online = false;
     channel = undefined;
     listRequest++;
@@ -349,6 +487,7 @@ export function createAppStore(options: StoreOptions = {}) {
     clearActivity();
     unread.clearOpen();
     selected = undefined;
+    setDetailToken(0);
     newlyCreated.clear();
     history = [];
     runtimes = [];
@@ -662,8 +801,8 @@ export function createAppStore(options: StoreOptions = {}) {
         setWebUpdate(message);
         noticeHistory.observeWebUpdate(message);
         touchNotices();
-        // サーバーが新しい版へ入れ替わっていたら、開いたままの古い画面を読み込み直す。
-        versionReloader.observe(message.version);
+        // サーバーが新しい版・ビルドへ入れ替わっていたら、開いたままの古い画面を読み込み直す。
+        versionReloader.observe(message.version, message.buildId);
         break;
       case "auth_flow_event":
         auth.ingestEvent(message.flow);
@@ -707,6 +846,7 @@ export function createAppStore(options: StoreOptions = {}) {
           chat.disconnected();
           clearTimeout(refreshTimer);
           clearInterval(updateTimer);
+          stopAllTitleWatchers();
           loadingUsage = false;
           updateRequests.clear();
           installing.clear();
@@ -952,7 +1092,9 @@ export function createAppStore(options: StoreOptions = {}) {
   }
 
   function openDetail(item: SessionListItem): void {
+    const switching = selected?.key !== item.key;
     selected = item;
+    if (switching || detailToken() === 0) setDetailToken(++detailTokenSeq);
     unread.markRead(endpoint, item);
     const closed = unread.setOpenConversation(endpoint, item.key, currentItems);
     publishList();
@@ -966,6 +1108,7 @@ export function createAppStore(options: StoreOptions = {}) {
   function closeDetail(): void {
     chat.leave();
     selected = undefined;
+    setDetailToken(0);
     const closed = unread.setOpenConversation(endpoint, undefined, currentItems);
     if (closed && online && client) void fetchLists(client, generation, closed);
     else if (closed) unread.confirmClosed(closed);
@@ -1002,9 +1145,13 @@ export function createAppStore(options: StoreOptions = {}) {
 
   function removeNewlyCreatedFor(item: SessionListItem): void {
     newlyCreated.delete(item.key);
+    stopTitleWatcher(item.key);
     if (item.sessionName) {
       for (const [key, entry] of newlyCreated) {
         if (entry.row.sessionName === item.sessionName) newlyCreated.delete(key);
+      }
+      for (const [key, watcher] of titleWatchers) {
+        if (watcher.sessionName === item.sessionName) stopTitleWatcher(key);
       }
     }
   }
@@ -1159,6 +1306,7 @@ export function createAppStore(options: StoreOptions = {}) {
       }
       const created = newlyCreated.get(item.key);
       if (created) newlyCreated.set(item.key, { ...created, row: { ...created.row, title: trimmed } });
+      stopTitleWatcher(item.key);
       if (searchResults.length > 0) {
         searchResults = searchResults.map(row => row.sessionId === item.sessionId && (row.agent ?? "claude") === item.agent
           ? { ...row, title: trimmed } : row);
@@ -1222,6 +1370,9 @@ export function createAppStore(options: StoreOptions = {}) {
     }
     newlyCreated.set(item.key, { row: item, epoch: generation });
     publishList();
+    if (!demoMode && (isPlaceholderTitle(item.title) || item.sessionId === item.sessionName)) {
+      watchMaterializedTitle(item);
+    }
   }
 
   return {
@@ -1229,7 +1380,7 @@ export function createAppStore(options: StoreOptions = {}) {
     clearOperationError: () => setOperationError(undefined),
     hello, items, filteredItems,
     tailSlots: () => deriveKyubiTailSlots(items()),
-    pending, filters, filterTabs, activeFilterTabId, modifiedFilterTabId, detail, usage,
+    pending, filters, filterTabs, activeFilterTabId, modifiedFilterTabId, detail, detailToken, usage,
     usageLoading: () => usageLoadingScopes().size > 0, usageLoadingScopes, usageError,
     cliUpdates, cliUpdatePending, notices: noticeRows, noticeRows, bodySearch,
     unreadBell: () => { noticeRevision(); return noticeHistory.hasUnread(); },
@@ -1250,6 +1401,7 @@ export function createAppStore(options: StoreOptions = {}) {
       touchNotices();
     },
     start, dispose, setDemo, connect, disconnect, resetUrl, setFilters, setQuery,
+    observeWebBuild: (serverVersion?: string, serverBuildId?: string) => versionReloader.observe(serverVersion, serverBuildId),
     applyFilterTab, saveFilterTab, updateFilterTab, renameFilterTab, removeFilterTab,
     searchBody, openDetail, closeDetail, togglePin, markRead, clearSessionCache, killSession, deleteConversation, renameSession,
     refreshUsage, requestUpdate, webUpdate, applyWebUpdate, setWebAutoUpdate, auth, chat, newSessionSocket, registerNewSession,

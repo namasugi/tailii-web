@@ -29,6 +29,8 @@ export interface WebUpdateStatusMessage {
   v: 1;
   /** 動いている Web サーバーの版。画面は自分の版と違えば読み込み直す。 */
   version: string;
+  /** 静的アセットのビルド識別子（同一 version の再ビルドも検知する）。 */
+  buildId?: string;
   /** 見張り役がいて、画面から更新を頼めるか。 */
   supervised: boolean;
   autoUpdate: boolean;
@@ -47,6 +49,8 @@ interface ConnectionRelayOptions {
 
 export interface UpdateBridgeOptions {
   version: string;
+  /** 配信中の静的アセットのビルド識別子を読む関数（任意）。 */
+  buildId?: () => string | undefined;
   statusPath?: string;
   settingsPath?: string;
   /** つながっている画面の数。 */
@@ -94,7 +98,14 @@ export function createUpdateBridge(options: UpdateBridgeOptions): UpdateBridge {
   }
 
   function current(): WebUpdateStatusMessage {
-    const base = { type: "web_update_status" as const, v: 1 as const, version: options.version, supervised };
+    const buildId = options.buildId?.();
+    const base = {
+      type: "web_update_status" as const,
+      v: 1 as const,
+      version: options.version,
+      ...(buildId ? { buildId } : {}),
+      supervised,
+    };
     if (!supervised) return { ...base, autoUpdate: false, state: "current" };
     if (restarting) return { ...base, autoUpdate: autoUpdate(), state: "updating" };
     const status = readJson(options.statusPath!);

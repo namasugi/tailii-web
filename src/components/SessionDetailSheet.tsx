@@ -7,7 +7,28 @@ import {
   makePastedTextFile, MAX_CHAT_ATTACHMENTS, MAX_CHAT_UPLOAD_BYTES, prepareChatImage,
   type PendingChatAttachment,
 } from "../domain/chatAttachments";
+import {
+  allowsJumpToLatest,
+  canExpandLocalWindow,
+  computeWindowTrim,
+  distanceFromBottom,
+  expandedWindowCount,
+  FOLLOWING_SHRINK_THRESHOLD,
+  HISTORY_TOP_THRESHOLD_PX,
+  INITIAL_HISTORY_PAGE_SIZE,
+  isAtBottom,
+  isContentUnderfilled,
+  isInHistoryPrefetchZone,
+  isInTailPrefetchZone,
+  isNearBottom,
+  JUMP_TO_LATEST_SHOW_DELAY_MS,
+  REANCHOR_DELAYS_MS,
+  resolveRestorablePosition,
+  shouldExpandHistory,
+  sliceHistoryWindow,
+} from "../domain/chatHistoryWindow";
 import type { ChatReviewReceipt, ChatRow } from "../domain/chatTimeline";
+import { groupChatDisplayRows, summarizeToolGroup } from "../domain/chatToolGroup";
 import { filterFolderName } from "../domain/filterTabs";
 import { basenameFromPath, classifyFileName, decodeBase64ImageUrl } from "../domain/hostFiles";
 import { stripTerminalControls } from "../domain/panePreview";
@@ -21,7 +42,6 @@ import { isHandoffConversationId } from "../protocol/apiAgentHandoff";
 import type { AppStore } from "../stores/appStore";
 import type { AudioNotifyEvent } from "../stores/audioStore";
 import type { ImageGalleryItem } from "../stores/imagePreviewStore";
-import { ApiAgentConfigFields } from "./ApiAgentConfigFields";
 import { ApiIcon } from "./ApiIcon";
 import { MarkdownContent } from "./MarkdownContent";
 import { ReviewAutoSwitch } from "./ReviewAutoSwitch";
@@ -32,11 +52,12 @@ import { createSessionLiveDisplay, SessionLiveView } from "./SessionLiveView";
 import { isSheetInteractive, Sheet } from "./Sheet";
 import { UiIcon } from "./UiIcon";
 import { WorkflowProgressBar } from "./WorkflowProgressBar";
-import { WorkflowProgressSheet } from "./WorkflowProgressSheet";
 import "./sessionChat.css";
 
 const ReviewDeckSheet = lazy(() => import("./ReviewDeckSheet"), { export: "ReviewDeckSheet" });
 const ApiAgentHandoff = lazy(() => import("./ApiAgentHandoff"), { export: "ApiAgentHandoff" });
+const ApiAgentConfigFields = lazy(() => import("./ApiAgentConfigFields"), { export: "ApiAgentConfigFields" });
+const WorkflowProgressSheet = lazy(() => import("./WorkflowProgressSheet"), { export: "WorkflowProgressSheet" });
 
 export interface SessionDetailSheetProps {
   item: SessionListItem;
@@ -85,12 +106,38 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
   let tapeRows!: HTMLOListElement;
   let reviewActions!: HTMLDivElement;
   let receiptsAtOpen = 0;
-  let follow = true;
-  let readingAnchor: { row: HTMLElement; offset: number } | undefined;
+  const rowKeyOf = (row: ChatRow) => `${row.kind}:${row.id}`;
+  const initialRestored = resolveRestorablePosition(chat.scrollPosition(props.item.key), chat.rows(), rowKeyOf);
+  const [visibleCount, setVisibleCount] = createSignal(initialRestored?.visibleCount ?? INITIAL_HISTORY_PAGE_SIZE);
+  const [tailSkip, setTailSkip] = createSignal(initialRestored?.tailSkip ?? 0);
+  const [nearBottom, setNearBottom] = createSignal(!initialRestored);
+  const [showJumpToLatest, setShowJumpToLatest] = createSignal(false);
+  const visibleRows = createMemo(() => sliceHistoryWindow(chat.rows(), visibleCount(), tailSkip()));
+  const displayRows = createMemo(() => groupChatDisplayRows(visibleRows()));
+  const hasOlderLocally = () => canExpandLocalWindow(visibleCount(), chat.rows().length);
+  const hasAnyOlder = () => hasOlderLocally() || chat.hasMore();
+  let follow = !initialRestored;
+  let userHasScrolled = false;
+  let readingAnchor: { rowKey: string; offset: number } | undefined = initialRestored
+    ? { rowKey: initialRestored.position.rowKey, offset: initialRestored.position.offset }
+    : undefined;
+  let restoringAnchor: { rowKey: string; offset: number } | undefined = readingAnchor;
   let tapeWidth = 0;
   let tapeHeight = 0;
   let restoredScrollTop: number | undefined;
+  let programmaticScroll = false;
+  let programmaticRaf: number | undefined;
+  let tapeScrollRaf: number | undefined;
   let paging = false;
+  let jumpSettling = false;
+  let reanchorTimers: ReturnType<typeof setTimeout>[] = [];
+  let jumpSettleTimers: ReturnType<typeof setTimeout>[] = [];
+  let jumpShowTimer: ReturnType<typeof setTimeout> | undefined;
+  let underfillTimer: ReturnType<typeof setTimeout> | undefined;
+  let previousRowCount = chat.rows().length;
+  let previousTailKey = chat.rows().length > 0 ? rowKeyOf(chat.rows()[chat.rows().length - 1]!) : undefined;
+  let previousLocalSendSeq = chat.localSendSeq();
+  let wasHistoryLoading = chat.historyLoading();
   let submitting = false;
   let restoredToken = 0;
   let queuedRestore: string[] = [];
@@ -144,7 +191,7 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
     return stripTerminalControls(chat.preview()?.text ?? (props.store.demo() ? props.item.snippet ?? "" : "")).trimEnd();
   });
   const showsLivePanel = () => props.item.api ? !!chat.apiStatus()
-    : !!terminalText().trim() || (ready() && props.item.busy) || awaitingUser()
+    : !!terminalText().trim() || (ready() && (props.item.busy || chat.liveActivity().active)) || awaitingUser()
       || (ready() && !props.item.recovery && !!props.item.pendingKind);
   const liveDisplay = createSessionLiveDisplay(chat, () => ({
     item: props.item, ready: ready(), demo: props.store.demo(), pendingKind: props.pending?.kind,
@@ -181,53 +228,469 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
     },
   );
 
-  function currentTapeAnchor(): typeof readingAnchor {
+  function findRowElement(rowKey: string): HTMLElement | undefined {
+    if (!tapeRows) return undefined;
+    for (let index = 0; index < tapeRows.children.length; index++) {
+      const child = tapeRows.children[index];
+      if (!(child instanceof HTMLElement)) continue;
+      if (child.dataset.rowKey === rowKey) return child;
+      const groupKeys = child.dataset.rowKeys;
+      if (groupKeys && groupKeys.split(" ").includes(rowKey)) return child;
+    }
+    return undefined;
+  }
+
+  function currentTapeAnchor(): { rowKey: string; offset: number; index: number } | undefined {
+    if (!tape || !tapeRows) return undefined;
     const top = tape.scrollTop;
-    // 読み込み後に消えることがある履歴ボタンを飛ばし、最初の可視行を探す。
-    let start = tapeRows.firstElementChild?.classList.contains("chat-older") ? 1 : 0;
-    let end = tapeRows.children.length;
+    const rowElements: HTMLElement[] = [];
+    for (let index = 0; index < tapeRows.children.length; index++) {
+      const child = tapeRows.children[index];
+      if (child instanceof HTMLElement && child.dataset.rowKey) rowElements.push(child);
+    }
+    if (rowElements.length === 0) return undefined;
+    let start = 0;
+    let end = rowElements.length;
     while (start < end) {
       const middle = Math.floor((start + end) / 2);
-      const row = tapeRows.children[middle] as HTMLElement;
+      const row = rowElements[middle]!;
       if (row.offsetTop + row.offsetHeight <= top + 1) start = middle + 1;
       else end = middle;
     }
-    const row = tapeRows.children[start];
-    if (row instanceof HTMLElement) return { row, offset: row.offsetTop - top };
+    const clampedIndex = Math.min(start, rowElements.length - 1);
+    const row = rowElements[clampedIndex];
+    if (row?.dataset.rowKey) return { rowKey: row.dataset.rowKey, offset: row.offsetTop - top, index: clampedIndex };
+    return undefined;
+  }
+
+  function clearReanchorTimers(): void {
+    for (const timer of reanchorTimers) clearTimeout(timer);
+    reanchorTimers = [];
+  }
+
+  function clearJumpSettleTimers(): void {
+    for (const timer of jumpSettleTimers) clearTimeout(timer);
+    jumpSettleTimers = [];
+    jumpSettling = false;
+  }
+
+  function cancelReadingRestore(): void {
+    clearReanchorTimers();
+    restoringAnchor = undefined;
+  }
+
+  function applyScrollTop(nextTop: number): void {
+    if (!tape?.isConnected) return;
+    programmaticScroll = true;
+    tape.scrollTop = nextTop;
+    restoredScrollTop = tape.scrollTop;
+    if (programmaticRaf !== undefined) cancelAnimationFrame(programmaticRaf);
+    programmaticRaf = requestAnimationFrame(() => {
+      programmaticRaf = undefined;
+      programmaticScroll = false;
+    });
+  }
+
+  function syncBottomIndicators(): void {
+    if (!tape?.isConnected) return;
+    const skip = tailSkip();
+    const near = isNearBottom(tape.scrollTop, tape.scrollHeight, tape.clientHeight, skip);
+    setNearBottom(near);
+  }
+
+  function recordScrollMemory(): void {
+    if (restoringAnchor || chat.historyLoading()) return;
+    if (follow && tailSkip() === 0) {
+      chat.rememberScrollPosition(props.item.key, undefined);
+      return;
+    }
+    if (!readingAnchor) return;
+    chat.rememberScrollPosition(props.item.key, {
+      rowKey: readingAnchor.rowKey,
+      offset: readingAnchor.offset,
+      visibleCount: visibleCount(),
+      tailSkip: tailSkip(),
+    });
   }
 
   function rememberTapePosition(): void {
-    follow = tape.scrollHeight - tape.clientHeight - tape.scrollTop < 48;
-    readingAnchor = follow ? undefined : currentTapeAnchor();
+    if (!tape?.isConnected) return;
+    const skip = tailSkip();
+    const atBottom = isAtBottom(tape.scrollTop, tape.scrollHeight, tape.clientHeight, skip);
+    const near = isNearBottom(tape.scrollTop, tape.scrollHeight, tape.clientHeight, skip);
+    setNearBottom(near);
+    follow = atBottom;
+    if (follow) {
+      readingAnchor = undefined;
+      chat.rememberScrollPosition(props.item.key, undefined);
+    } else {
+      const anchor = currentTapeAnchor();
+      readingAnchor = anchor ? { rowKey: anchor.rowKey, offset: anchor.offset } : undefined;
+      recordScrollMemory();
+    }
   }
 
   function restoreTapePosition(): void {
-    if (follow) tape.scrollTop = tape.scrollHeight;
-    else if (readingAnchor?.row.parentElement === tapeRows) {
-      tape.scrollTop = readingAnchor.row.offsetTop - readingAnchor.offset;
+    if (!tape?.isConnected) return;
+    if (follow && tailSkip() === 0) {
+      applyScrollTop(tape.scrollHeight);
+      setNearBottom(true);
+    } else if (readingAnchor) {
+      const row = findRowElement(readingAnchor.rowKey);
+      if (row) applyScrollTop(Math.max(0, row.offsetTop - readingAnchor.offset));
     }
-    restoredScrollTop = tape.scrollTop;
+  }
+
+  function scheduleReanchorToBottom(): void {
+    clearReanchorTimers();
+    restoringAnchor = undefined;
+    follow = true;
+    readingAnchor = undefined;
+    setNearBottom(true);
+    chat.rememberScrollPosition(props.item.key, undefined);
+    if (tape?.isConnected) applyScrollTop(tape.scrollHeight);
+    let elapsed = 0;
+    for (const delay of REANCHOR_DELAYS_MS) {
+      elapsed += delay;
+      const timer = setTimeout(() => {
+        if (!follow || userHasScrolled || paging || tailSkip() > 0 || !tape?.isConnected) return;
+        applyScrollTop(tape.scrollHeight);
+        syncBottomIndicators();
+      }, elapsed);
+      reanchorTimers.push(timer);
+    }
+  }
+
+  function scheduleReanchorToReadingPosition(target: { rowKey: string; offset: number }): void {
+    clearReanchorTimers();
+    restoringAnchor = target;
+    readingAnchor = target;
+    follow = false;
+    setNearBottom(false);
+    const applyTarget = () => {
+      if (!restoringAnchor || userHasScrolled || !tape?.isConnected) return;
+      const row = findRowElement(restoringAnchor.rowKey);
+      if (row) applyScrollTop(Math.max(0, row.offsetTop - restoringAnchor.offset));
+    };
+    applyTarget();
+    let elapsed = 0;
+    for (const delay of REANCHOR_DELAYS_MS) {
+      elapsed += delay;
+      const timer = setTimeout(applyTarget, elapsed);
+      reanchorTimers.push(timer);
+    }
+    const finishTimer = setTimeout(() => {
+      if (!restoringAnchor) return;
+      restoringAnchor = undefined;
+      if (tape?.isConnected) syncBottomIndicators();
+      recordScrollMemory();
+    }, elapsed + 50);
+    reanchorTimers.push(finishTimer);
+  }
+
+  function maybeTrimWindow(): void {
+    if (!tape?.isConnected || paging || restoringAnchor || jumpSettling || chat.historyLoading()) return;
+    const total = chat.rows().length;
+    const mounted = visibleRows().length;
+    const anchor = currentTapeAnchor();
+    const trim = computeWindowTrim({
+      visibleCount: visibleCount(),
+      tailSkip: tailSkip(),
+      total,
+      followsBottom: follow && tailSkip() === 0,
+      visibleAnchorIndex: anchor?.index ?? 0,
+      mountedCount: mounted,
+    });
+    if (!trim) return;
+    if (trim.trimmedHead > 0 && !follow && anchor) {
+      paging = true;
+      setVisibleCount(trim.visibleCount);
+      setTailSkip(trim.tailSkip);
+      requestAnimationFrame(() => {
+        paging = false;
+        if (!tape?.isConnected) return;
+        const row = findRowElement(anchor.rowKey);
+        if (row) applyScrollTop(Math.max(0, row.offsetTop - anchor.offset));
+        syncBottomIndicators();
+        recordScrollMemory();
+      });
+      return;
+    }
+    setVisibleCount(trim.visibleCount);
+    setTailSkip(trim.tailSkip);
+    if (trim.trimmedTail > 0) setNearBottom(false);
+    if (follow && trim.tailSkip === 0) {
+      requestAnimationFrame(() => {
+        if (follow && !paging && tape?.isConnected) applyScrollTop(tape.scrollHeight);
+      });
+    } else {
+      recordScrollMemory();
+    }
+  }
+
+  function maybeExpandByScroll(): void {
+    if (!tape?.isConnected || paging || chat.historyLoading()) return;
+    const top = tape.scrollTop;
+    const height = tape.clientHeight;
+    const bottomDist = distanceFromBottom(top, tape.scrollHeight, height);
+    const near = isNearBottom(top, tape.scrollHeight, height, tailSkip());
+    if (
+      hasAnyOlder()
+      && shouldExpandHistory({
+        inPrefetchZone: isInHistoryPrefetchZone(top, height),
+        isAtTop: top < HISTORY_TOP_THRESHOLD_PX,
+        nearBottom: near,
+        userHasScrolled,
+        isRestoring: !!restoringAnchor,
+        hidesHistory: chat.historyLoading(),
+      })
+    ) {
+      void loadOlder();
+      return;
+    }
+    if (tailSkip() > 0 && !restoringAnchor && isInTailPrefetchZone(bottomDist, height)) {
+      expandNewer();
+    }
+  }
+
+  function scheduleUnderfillCheck(): void {
+    if (underfillTimer !== undefined) clearTimeout(underfillTimer);
+    underfillTimer = setTimeout(() => {
+      underfillTimer = undefined;
+      if (!tape?.isConnected || paging || restoringAnchor || chat.historyLoading() || chat.rows().length === 0) return;
+      if (hasAnyOlder() && isContentUnderfilled(tape.scrollHeight, tape.clientHeight)) {
+        void loadOlder(true);
+      }
+    }, 180);
+  }
+
+  function markUserScrollIntent(): void {
+    userHasScrolled = true;
+    programmaticScroll = false;
+    restoredScrollTop = undefined;
+    cancelReadingRestore();
+    if (jumpSettling) clearJumpSettleTimers();
+  }
+
+  function processTapeScroll(): void {
+    if (!tape?.isConnected) return;
+    // リサイズに伴うブラウザーの補正やプログラム由来のスクロール（スムーズスクロール中を含む）で、利用者が選んでいた位置を上書きしない。
+    if (
+      paging
+      || programmaticScroll
+      || jumpSettling
+      || tape.clientWidth !== tapeWidth
+      || tape.clientHeight !== tapeHeight
+      || (restoredScrollTop !== undefined && Math.abs(tape.scrollTop - restoredScrollTop) <= 1)
+    ) return;
+    restoredScrollTop = undefined;
+    userHasScrolled = true;
+    cancelReadingRestore();
+    rememberTapePosition();
+    maybeExpandByScroll();
+    if (follow && tailSkip() === 0) maybeTrimWindow();
   }
 
   function onTapeScroll(): void {
-    // リサイズに伴うブラウザーの補正で、利用者が選んでいた位置を上書きしない。
-    if (paging || tape.clientWidth !== tapeWidth || tape.clientHeight !== tapeHeight
-      || tape.scrollTop === restoredScrollTop) return;
-    restoredScrollTop = undefined;
-    rememberTapePosition();
+    if (paging || programmaticScroll || jumpSettling) return;
+    if (typeof requestAnimationFrame !== "function") {
+      processTapeScroll();
+      return;
+    }
+    if (tapeScrollRaf !== undefined) return;
+    tapeScrollRaf = requestAnimationFrame(() => {
+      tapeScrollRaf = undefined;
+      processTapeScroll();
+    });
+  }
+
+  function jumpToLatest(): void {
+    if (!tape?.isConnected) return;
+    cancelReadingRestore();
+    clearJumpSettleTimers();
+    if (jumpShowTimer !== undefined) {
+      clearTimeout(jumpShowTimer);
+      jumpShowTimer = undefined;
+    }
+    setShowJumpToLatest(false);
+    follow = true;
+    readingAnchor = undefined;
+    setNearBottom(true);
+    chat.rememberScrollPosition(props.item.key, undefined);
+
+    const replacesRows = tailSkip() > 0 || visibleCount() > FOLLOWING_SHRINK_THRESHOLD;
+    if (replacesRows) {
+      setTailSkip(0);
+      setVisibleCount(INITIAL_HISTORY_PAGE_SIZE);
+      requestAnimationFrame(() => {
+        if (!tape?.isConnected) return;
+        applyScrollTop(tape.scrollHeight);
+        syncBottomIndicators();
+      });
+      jumpSettling = true;
+      let elapsed = 0;
+      for (const delay of REANCHOR_DELAYS_MS) {
+        elapsed += delay;
+        const timer = setTimeout(() => {
+          if (!follow || !tape?.isConnected) return;
+          applyScrollTop(tape.scrollHeight);
+          syncBottomIndicators();
+        }, elapsed);
+        jumpSettleTimers.push(timer);
+      }
+      jumpSettleTimers.push(setTimeout(() => {
+        jumpSettling = false;
+        syncBottomIndicators();
+      }, elapsed + 50));
+      return;
+    }
+
+    const reducedMotion = typeof window !== "undefined"
+      && typeof window.matchMedia === "function"
+      && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    jumpSettling = true;
+    if (typeof tape.scrollTo === "function" && !reducedMotion) {
+      programmaticScroll = true;
+      tape.scrollTo({ top: tape.scrollHeight, behavior: "smooth" });
+      if (programmaticRaf !== undefined) cancelAnimationFrame(programmaticRaf);
+      programmaticRaf = requestAnimationFrame(() => {
+        programmaticRaf = undefined;
+        programmaticScroll = false;
+      });
+    } else {
+      applyScrollTop(tape.scrollHeight);
+    }
+    for (const delay of [350, 750]) {
+      jumpSettleTimers.push(setTimeout(() => {
+        if (!follow || !tape?.isConnected) return;
+        if (!isAtBottom(tape.scrollTop, tape.scrollHeight, tape.clientHeight, tailSkip())) {
+          applyScrollTop(tape.scrollHeight);
+        }
+        syncBottomIndicators();
+      }, delay));
+    }
+    jumpSettleTimers.push(setTimeout(() => {
+      jumpSettling = false;
+      syncBottomIndicators();
+      maybeTrimWindow();
+    }, 800));
   }
 
   let scrollRaf: number | undefined;
-  createEffect(() => chat.rows(), () => {
-    if (!follow || paging || scrollRaf !== undefined) return;
+  createEffect(() => chat.rows(), (rows) => {
+    const prevCount = previousRowCount;
+    const newCount = rows.length;
+    const newTailKey = newCount > 0 ? rowKeyOf(rows[newCount - 1]!) : undefined;
+    const appendedAtTail = previousTailKey !== undefined
+      && prevCount >= 1
+      && prevCount <= newCount
+      && rowKeyOf(rows[prevCount - 1]!) === previousTailKey;
+    const wasEmpty = prevCount === 0 && newCount > 0;
+    previousRowCount = newCount;
+    previousTailKey = newTailKey;
+
+    if (tailSkip() > 0 && newCount < visibleCount() && visibleRows().length === 0) {
+      setTailSkip(0);
+      setVisibleCount(INITIAL_HISTORY_PAGE_SIZE);
+      scheduleReanchorToBottom();
+      return;
+    }
+
+    if (appendedAtTail && !follow && newCount > prevCount) {
+      const added = newCount - prevCount;
+      if (tailSkip() > 0) {
+        setTailSkip(skip => skip + added);
+        setVisibleCount(count => count + added);
+      } else {
+        setVisibleCount(count => Math.min(newCount, count + added, Math.max(count, INITIAL_HISTORY_PAGE_SIZE * 6)));
+      }
+      recordScrollMemory();
+      return;
+    }
+
+    if (wasEmpty && !restoringAnchor) {
+      userHasScrolled = false;
+      scheduleReanchorToBottom();
+      scheduleUnderfillCheck();
+      return;
+    }
+
+    if (!follow || paging || tailSkip() > 0 || scrollRaf !== undefined) return;
     scrollRaf = requestAnimationFrame(() => {
       scrollRaf = undefined;
-      if (follow && !paging && tape?.isConnected) tape.scrollTop = tape.scrollHeight;
+      if (follow && !paging && tailSkip() === 0 && tape?.isConnected) {
+        applyScrollTop(tape.scrollHeight);
+        syncBottomIndicators();
+        maybeTrimWindow();
+      }
     });
   });
+
+  createEffect(() => chat.historyLoading(), (loading) => {
+    const finished = wasHistoryLoading && !loading;
+    wasHistoryLoading = loading;
+    if (finished && !restoringAnchor && !userHasScrolled) {
+      scheduleReanchorToBottom();
+      scheduleUnderfillCheck();
+    }
+  });
+
+  createEffect(() => chat.localSendSeq(), (seq) => {
+    if (seq === previousLocalSendSeq) return;
+    previousLocalSendSeq = seq;
+    cancelReadingRestore();
+    clearJumpSettleTimers();
+    if (tailSkip() > 0) {
+      setTailSkip(0);
+      setVisibleCount(INITIAL_HISTORY_PAGE_SIZE);
+    }
+    follow = true;
+    readingAnchor = undefined;
+    setNearBottom(true);
+    chat.rememberScrollPosition(props.item.key, undefined);
+    requestAnimationFrame(() => {
+      if (tape?.isConnected) applyScrollTop(tape.scrollHeight);
+    });
+  });
+
+  createEffect(
+    () => allowsJumpToLatest({
+      nearBottom: nearBottom(),
+      hasRows: chat.rows().length > 0,
+      hidesHistory: chat.historyLoading(),
+    }),
+    (allows) => {
+      if (!allows) {
+        if (jumpShowTimer !== undefined) {
+          clearTimeout(jumpShowTimer);
+          jumpShowTimer = undefined;
+        }
+        setShowJumpToLatest(false);
+        return;
+      }
+      if (showJumpToLatest() || jumpShowTimer !== undefined || jumpSettling) return;
+      jumpShowTimer = setTimeout(() => {
+        jumpShowTimer = undefined;
+        if (!jumpSettling && allowsJumpToLatest({
+          nearBottom: nearBottom(),
+          hasRows: chat.rows().length > 0,
+          hidesHistory: chat.historyLoading(),
+        })) {
+          setShowJumpToLatest(true);
+        }
+      }, JUMP_TO_LATEST_SHOW_DELAY_MS);
+    },
+  );
+
   onSettled(() => {
     tapeWidth = tape.clientWidth;
     tapeHeight = tape.clientHeight;
+    if (restoringAnchor) {
+      scheduleReanchorToReadingPosition(restoringAnchor);
+    } else if (chat.rows().length > 0 && !chat.historyLoading()) {
+      scheduleReanchorToBottom();
+      scheduleUnderfillCheck();
+    }
     const resize = new ResizeObserver(() => {
       const width = tape.clientWidth;
       const height = tape.clientHeight;
@@ -256,27 +719,90 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
     setDraft(current => [...texts, current].filter(Boolean).join("\n\n"));
   }
 
-  async function loadOlder(): Promise<void> {
-    if (!tape || paging) return;
+  function expandNewer(): void {
+    if (!tape || paging || tailSkip() <= 0) return;
     paging = true;
-    const anchor = currentTapeAnchor();
-    await chat.older();
+    setTailSkip(skip => Math.max(0, skip - INITIAL_HISTORY_PAGE_SIZE));
     requestAnimationFrame(() => {
       paging = false;
-      if (!tape.isConnected) return;
-      if (anchor?.row.parentElement === tapeRows && tape.scrollHeight > tape.clientHeight) {
-        follow = false;
-        readingAnchor = anchor;
-        restoreTapePosition();
+      if (!tape?.isConnected) return;
+      syncBottomIndicators();
+      recordScrollMemory();
+      maybeTrimWindow();
+    });
+  }
+
+  async function loadOlder(autoFill = false): Promise<void> {
+    if (!tape || paging) return;
+    if (hasOlderLocally()) {
+      paging = true;
+      const anchor = currentTapeAnchor();
+      setVisibleCount(count => expandedWindowCount(count, chat.rows().length));
+      requestAnimationFrame(() => {
+        paging = false;
+        if (!tape?.isConnected) return;
+        if (!autoFill && !follow && anchor) {
+          const row = findRowElement(anchor.rowKey);
+          if (row && tape.scrollHeight > tape.clientHeight) {
+            readingAnchor = { rowKey: anchor.rowKey, offset: anchor.offset };
+            applyScrollTop(Math.max(0, row.offsetTop - anchor.offset));
+            syncBottomIndicators();
+            recordScrollMemory();
+          } else {
+            rememberTapePosition();
+          }
+        } else if (follow && tailSkip() === 0) {
+          applyScrollTop(tape.scrollHeight);
+          syncBottomIndicators();
+        }
+        maybeTrimWindow();
+        if (autoFill) scheduleUnderfillCheck();
+      });
+      return;
+    }
+    if (!chat.hasMore() || chat.loadingMore() || !connected()) return;
+    paging = true;
+    const anchor = currentTapeAnchor();
+    const beforeTotal = chat.rows().length;
+    await chat.older();
+    const added = Math.max(0, chat.rows().length - beforeTotal);
+    if (added > 0) {
+      setVisibleCount(count => Math.min(chat.rows().length, count + Math.min(added, INITIAL_HISTORY_PAGE_SIZE)));
+    }
+    requestAnimationFrame(() => {
+      paging = false;
+      if (!tape?.isConnected) return;
+      if (!autoFill && anchor && tape.scrollHeight > tape.clientHeight) {
+        const row = findRowElement(anchor.rowKey);
+        if (row) {
+          follow = false;
+          readingAnchor = { rowKey: anchor.rowKey, offset: anchor.offset };
+          applyScrollTop(Math.max(0, row.offsetTop - anchor.offset));
+          syncBottomIndicators();
+          recordScrollMemory();
+        } else {
+          rememberTapePosition();
+        }
+      } else if (follow && tailSkip() === 0) {
+        applyScrollTop(tape.scrollHeight);
+        syncBottomIndicators();
       } else {
         restoredScrollTop = undefined;
         rememberTapePosition();
       }
+      maybeTrimWindow();
+      if (autoFill && added > 0) scheduleUnderfillCheck();
     });
   }
 
   onCleanup(() => {
     if (scrollRaf !== undefined) cancelAnimationFrame(scrollRaf);
+    if (programmaticRaf !== undefined) cancelAnimationFrame(programmaticRaf);
+    if (tapeScrollRaf !== undefined) cancelAnimationFrame(tapeScrollRaf);
+    clearReanchorTimers();
+    clearJumpSettleTimers();
+    if (jumpShowTimer !== undefined) clearTimeout(jumpShowTimer);
+    if (underfillTimer !== undefined) clearTimeout(underfillTimer);
     props.insertPathRef?.(undefined);
     for (const controller of uploadControllers.values()) controller.abort();
     uploadControllers.clear();
@@ -502,8 +1028,15 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
     setShowReview(false);
     requestAnimationFrame(() => {
       if (tape?.isConnected && chat.rows().filter(row => row.kind === "review").length > receiptsAtOpen) {
+        if (tailSkip() > 0) {
+          setTailSkip(0);
+          setVisibleCount(INITIAL_HISTORY_PAGE_SIZE);
+        }
         follow = true;
-        tape.scrollTop = tape.scrollHeight;
+        readingAnchor = undefined;
+        setNearBottom(true);
+        chat.rememberScrollPosition(props.item.key, undefined);
+        applyScrollTop(tape.scrollHeight);
       }
       if (reviewActions?.isConnected && isSheetInteractive(reviewActions.closest("dialog"))) {
         reviewActions.querySelector<HTMLElement>(".chat-review-entry, .chat-review-request")?.focus({ preventScroll: true });
@@ -578,82 +1111,94 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
           setShowWorkflow(true);
         }}
       />
-      <div class="chat-tape" ref={tape} onScroll={onTapeScroll}>
+      <div class="chat-tape-stage">
+      <div
+        class="chat-tape"
+        ref={tape}
+        onScroll={onTapeScroll}
+        onWheel={markUserScrollIntent}
+        onTouchStart={markUserScrollIntent}
+        onPointerDown={markUserScrollIntent}
+      >
         <ol class="chat-tape-rows" ref={tapeRows} aria-label={t("会話ログ", "Conversation log")}>
-          <Show when={chat.hasMore()}>
+          <Show when={!chat.historyLoading() && hasAnyOlder()}>
             <li class="chat-older">
-              <button class="action-button" type="button" disabled={chat.loadingMore() || !connected()}
+              <button class="action-button" type="button" disabled={chat.loadingMore() || (!hasOlderLocally() && !connected())}
                 aria-label={historyLabel()} title={chat.loadingMore() ? t("読み込み中…", "Loading…") : historyLabel()}
                 data-busy={chat.loadingMore() ? "" : undefined}
                 onClick={() => void loadOlder()}>
                 <span class="chat-icon chat-history-icon" aria-hidden="true" />
-                <span aria-hidden="true">{t("履歴", "History")}</span>
+                <span aria-hidden="true">{chat.loadingMore() ? t("読み込み中…", "Loading…") : t("履歴", "History")}</span>
               </button>
               <span class="visually-hidden" role="status">{chat.loadingMore() ? t("履歴を読み込み中…", "Loading history…") : ""}</span>
             </li>
           </Show>
-          <Show when={chat.rows().length === 0}>
+          <Show when={chat.historyLoading() || chat.rows().length === 0}>
             <li class="chat-empty">
-              {chat.link() === "connecting" ? t("会話を読み込んでいます…", "Loading conversation…")
+              {chat.historyLoading() || chat.link() === "connecting" ? t("会話を読み込んでいます…", "Loading conversation…")
                 : chat.link() === "ready" ? t("発言はまだありません。", "No messages yet.")
                   : props.item.peerLive ? t("別の場所で開いている会話です。", "This session is open elsewhere.")
                     : props.item.lastMessage ? `${t("最後の発言", "Last message")} · ${props.item.lastMessage}` : t("会話の記録を表示できません。", "Unable to display conversation history.")}
             </li>
           </Show>
-          <For each={chat.rows()} keyed={row => `${row.kind}:${row.id}`}>{row => {
+          <Show when={!chat.historyLoading()}>
+          <For each={displayRows()} keyed={row => row.kind === "toolGroup" ? `toolGroup:${row.rowKey}` : `${row.kind}:${row.id}`}>{row => {
             const cur = row();
-            if (cur.kind === "tool") {
+            const openWebUrl = props.onOpenWebPreview ? (url: string) => props.onOpenWebPreview?.(url, "url") : undefined;
+            if (cur.kind === "toolGroup") {
+              const group = () => row() as Extract<typeof cur, { kind: "toolGroup" }>;
+              const summary = createMemo(() => summarizeToolGroup(group().tools));
+              const [expanded, setExpanded] = createSignal(false);
               return (
-                <li class="chat-tool"><details><summary>
-                  <span>{row().kind === "tool" ? (row() as Extract<typeof cur, { kind: "tool" }>).tool.label : ""}</span>
-                  <Show when={(row() as Extract<typeof cur, { kind: "tool" }>).tool.addedLines || (row() as Extract<typeof cur, { kind: "tool" }>).tool.removedLines}>
-                    <span class="mono chat-tool-diff-stat">
-                      {(row() as Extract<typeof cur, { kind: "tool" }>).tool.addedLines ? ` +${(row() as Extract<typeof cur, { kind: "tool" }>).tool.addedLines}` : ""}
-                      {(row() as Extract<typeof cur, { kind: "tool" }>).tool.removedLines ? ` −${(row() as Extract<typeof cur, { kind: "tool" }>).tool.removedLines}` : ""}
-                    </span>
-                  </Show>
-                </summary>
-                  <Show when={(row() as Extract<typeof cur, { kind: "tool" }>).tool.file}>
-                    {file => (
-                      <button type="button" class="chat-inline-link mono" onClick={() => openHostTargetPath(file())}>
-                        {file()}
-                      </button>
-                    )}
-                  </Show>
-                  <Show when={(row() as Extract<typeof cur, { kind: "tool" }>).tool.url}>
-                    {url => (
-                      <button type="button" class="chat-inline-link mono" onClick={() => props.onOpenWebPreview?.(url(), "url")}>
-                        {url()}
-                      </button>
-                    )}
-                  </Show>
-                  <Show when={(row() as Extract<typeof cur, { kind: "tool" }>).tool.files?.length}>
-                    <div class="chat-delivered-files">
-                      <For each={(row() as Extract<typeof cur, { kind: "tool" }>).tool.files}>{delivered => (
-                        <button type="button" class="action-button chat-tool-pill" onClick={() => openHostTargetPath(delivered)}>
-                          <ApiIcon name={classifyFileName(delivered) === "video" || classifyFileName(delivered) === "audio" ? "player-play" : "file-text"} size={14} />
-                          <span>{basenameFromPath(delivered)}</span>
-                        </button>
-                      )}</For>
-                    </div>
-                  </Show>
-                  <Show when={(row() as Extract<typeof cur, { kind: "tool" }>).tool.description}><p>{(row() as Extract<typeof cur, { kind: "tool" }>).tool.description}</p></Show>
-                  <Show when={(row() as Extract<typeof cur, { kind: "tool" }>).tool.command}><pre>{(row() as Extract<typeof cur, { kind: "tool" }>).tool.command}</pre></Show>
-                  <Show when={(row() as Extract<typeof cur, { kind: "tool" }>).tool.diff}>
-                    {diff => (
-                      <div class="chat-tool-diff">
-                        <Show when={diff().oldString}><pre class="chat-delete">{diff().oldString}</pre></Show>
-                        <Show when={diff().newString}><pre class="chat-add">{diff().newString}</pre></Show>
-                      </div>
-                    )}
-                  </Show>
-                </details></li>
+                <li class="chat-tool-group" data-row-key={group().rowKey} data-row-keys={group().rowKeys.join(" ")}>
+                  <details onToggle={event => setExpanded(event.currentTarget.open)}>
+                    <summary class="chat-tool-group-summary">
+                      <ApiIcon name="terminal-2" size={14} class="chat-tool-group-icon" />
+                      <span class="chat-tool-group-text">{summary().text}</span>
+                      <Show when={summary().addedLines || summary().removedLines}>
+                        <span class="mono chat-tool-diff-stat">
+                          {summary().addedLines ? ` +${summary().addedLines}` : ""}
+                          {summary().removedLines ? ` −${summary().removedLines}` : ""}
+                        </span>
+                      </Show>
+                      <span class="chat-tool-group-count mono">{summary().count}</span>
+                      <ApiIcon name="chevron-right" size={14} class="chat-tool-group-chevron" />
+                    </summary>
+                    <Show when={expanded()}>
+                      <ul class="chat-tool-group-list">
+                        <For each={group().tools}>{tool => (
+                          <li class="chat-tool">
+                            <ToolActivityDetails
+                              tool={tool}
+                              onOpenPath={openHostTargetPath}
+                              onOpenUrl={openWebUrl}
+                            />
+                          </li>
+                        )}</For>
+                      </ul>
+                    </Show>
+                  </details>
+                </li>
               );
             }
+            if (cur.kind === "tool") {
+              const toolRow = () => row() as Extract<typeof cur, { kind: "tool" }>;
+              return (
+                <li class="chat-tool" data-row-key={toolRow().rowKey}>
+                  <ToolActivityDetails
+                    tool={toolRow().tool}
+                    onOpenPath={openHostTargetPath}
+                    onOpenUrl={openWebUrl}
+                  />
+                </li>
+              );
+            }
+            const key = rowKeyOf(cur);
             if (cur.kind === "image") {
               const img = () => (row() as Extract<typeof cur, { kind: "image" }>).image;
               return (
                 <ChatInlineImageRow
+                  rowKey={key}
                   image={img()}
                   onOpen={() => {
                     const all = chat.rows().flatMap(entry => entry.kind === "image" ? [{
@@ -671,11 +1216,11 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
               );
             }
             if (cur.kind === "review") {
-              return <ReviewReceiptRow receipt={(row() as Extract<typeof cur, { kind: "review" }>).receipt} />;
+              return <ReviewReceiptRow rowKey={key} receipt={(row() as Extract<typeof cur, { kind: "review" }>).receipt} />;
             }
             const textRow = () => row() as Extract<typeof cur, { kind: "text" }>;
             return (
-              <li class="chat-line" data-role={textRow().role}>
+              <li class="chat-line" data-row-key={key} data-role={textRow().role}>
                 <span class={textRow().role === "system" ? "chat-speaker" : "visually-hidden"}>
                   {textRow().role === "user" ? t("あなた", "You") : textRow().role === "assistant" ? agentLabel(props.item.agent) : t("通知", "Notice")}
                 </span>
@@ -683,12 +1228,32 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
                   text={textRow().text}
                   streaming={!textRow().eof}
                   streamingLabel={ready() && !props.item.recovery ? t("応答中", "Responding") : t("最後に受信した応答", "Last received response")}
-                  onOpenUrl={props.onOpenWebPreview ? (url) => props.onOpenWebPreview?.(url, "url") : undefined}
+                  onOpenUrl={openWebUrl}
                 />
               </li>
             );
           }}</For>
+          <Show when={tailSkip() > 0}>
+            <li class="chat-newer">
+              <button type="button" class="action-button" onClick={expandNewer}>
+                {t("新しい発言を表示", "Show newer messages")}
+              </button>
+            </li>
+          </Show>
+          </Show>
         </ol>
+      </div>
+      <Show when={showJumpToLatest()}>
+        <button
+          type="button"
+          class="chat-jump-latest"
+          aria-label={t("最新のメッセージへ移動", "Jump to latest message")}
+          title={t("最新のメッセージへ移動", "Jump to latest message")}
+          onClick={jumpToLatest}
+        >
+          <UiIcon name="arrow-down" size={18} />
+        </button>
+      </Show>
       </div>
       <Show when={showsLivePanel()}>
         <SessionLiveView chat={chat} api={props.item.api} demo={props.store.demo()}
@@ -890,7 +1455,6 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
         });
       }} />
     </Show>
-    </Loading>
     <Show when={showWorkflow()}>
       <WorkflowProgressSheet
         workflow={chat.workflow}
@@ -906,6 +1470,7 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
         onOpenUrl={url => props.onOpenWebPreview?.(url, "url")}
       />
     </Show>
+    </Loading>
     <Show when={showControls()}>
       <Sheet
         class="chat-control-sheet"
@@ -1108,7 +1673,65 @@ function revokeBlobUrl(url?: string): void {
   if (url && url.startsWith("blob:")) URL.revokeObjectURL(url);
 }
 
+function ToolActivityDetails(props: {
+  tool: Extract<ChatRow, { kind: "tool" }>["tool"];
+  onOpenPath: (path: string) => void;
+  onOpenUrl?: (url: string) => void;
+}) {
+  const [expanded, setExpanded] = createSignal(false);
+  return (
+    <details onToggle={event => setExpanded(event.currentTarget.open)}>
+      <summary>
+        <span>{props.tool.label}</span>
+        <Show when={props.tool.addedLines || props.tool.removedLines}>
+          <span class="mono chat-tool-diff-stat">
+            {props.tool.addedLines ? ` +${props.tool.addedLines}` : ""}
+            {props.tool.removedLines ? ` −${props.tool.removedLines}` : ""}
+          </span>
+        </Show>
+      </summary>
+      <Show when={expanded()}>
+        <Show when={props.tool.file}>
+          {file => (
+            <button type="button" class="chat-inline-link mono" onClick={() => props.onOpenPath(file())}>
+              {file()}
+            </button>
+          )}
+        </Show>
+        <Show when={props.tool.url}>
+          {url => (
+            <button type="button" class="chat-inline-link mono" onClick={() => props.onOpenUrl?.(url())}>
+              {url()}
+            </button>
+          )}
+        </Show>
+        <Show when={props.tool.files?.length}>
+          <div class="chat-delivered-files">
+            <For each={props.tool.files}>{delivered => (
+              <button type="button" class="action-button chat-tool-pill" onClick={() => props.onOpenPath(delivered)}>
+                <ApiIcon name={classifyFileName(delivered) === "video" || classifyFileName(delivered) === "audio" ? "player-play" : "file-text"} size={14} />
+                <span>{basenameFromPath(delivered)}</span>
+              </button>
+            )}</For>
+          </div>
+        </Show>
+        <Show when={props.tool.description}><p>{props.tool.description}</p></Show>
+        <Show when={props.tool.command}><pre>{props.tool.command}</pre></Show>
+        <Show when={props.tool.diff}>
+          {diff => (
+            <div class="chat-tool-diff">
+              <Show when={diff().oldString}><pre class="chat-delete">{diff().oldString}</pre></Show>
+              <Show when={diff().newString}><pre class="chat-add">{diff().newString}</pre></Show>
+            </div>
+          )}
+        </Show>
+      </Show>
+    </details>
+  );
+}
+
 function ChatInlineImageRow(props: {
+  rowKey?: string;
   image: Extract<ChatRow, { kind: "image" }>["image"];
   onOpen: () => void;
 }) {
@@ -1119,7 +1742,7 @@ function ChatInlineImageRow(props: {
   });
   const visibleThumb = () => !failed() ? thumbUrl() : undefined;
   return (
-    <li class="chat-inline-image-row">
+    <li class="chat-inline-image-row" data-row-key={props.rowKey}>
       <button type="button" class="chat-inline-image-btn" onClick={props.onOpen}>
         <Show when={visibleThumb()} fallback={<ApiIcon name="photo" size={26} />}>
           {thumb => <img src={thumb()} alt={basenameFromPath(props.image.path)} onError={() => setFailed(true)} />}
@@ -1181,7 +1804,7 @@ function ApiAgentResumeDialog(props: { chat: AppStore["chat"]; connected: boolea
   </Sheet>;
 }
 
-function ReviewReceiptRow(props: { receipt: ChatReviewReceipt }) {
+function ReviewReceiptRow(props: { rowKey?: string; receipt: ChatReviewReceipt }) {
   const entries = () => props.receipt.cards.map(card => ({
     title: card.title, answer: props.receipt.result.answers.find(answer => answer.cardId === card.id),
   }));
@@ -1202,7 +1825,7 @@ function ReviewReceiptRow(props: { receipt: ChatReviewReceipt }) {
   const preview = () => (firstFix()?.reasons?.[0] ? reviewReasonLabel(firstFix()!.reasons![0]!) : undefined)
     || cleanNote(firstFix()?.note ?? "").split("\n").map(line => line.trim()).find(line => line && !isDrawing(line));
   return (
-    <li class="chat-review-receipt">
+    <li class="chat-review-receipt" data-row-key={props.rowKey}>
       <details>
         <summary>
           <span class="chat-receipt-title">{t("確認カードの回答", "Review Card Response")}</span>

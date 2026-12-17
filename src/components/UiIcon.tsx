@@ -31,6 +31,7 @@ export type UiIconName =
   | "zoom-in"
   | "zoom-out"
   | "arrow-up"
+  | "arrow-down"
   | "settings";
 
 function iconPaths(name: UiIconName): JSX.Element {
@@ -191,6 +192,8 @@ function iconPaths(name: UiIconName): JSX.Element {
       </>;
     case "arrow-up":
       return <path d="M12 19V5.5M6.5 11L12 5.5L17.5 11" />;
+    case "arrow-down":
+      return <path d="M12 5V18.5M6.5 13L12 18.5L17.5 13" />;
     case "settings":
       return <>
         <circle cx="12" cy="12" r="3" />

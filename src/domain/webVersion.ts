@@ -4,16 +4,23 @@
 // 版が違うと分かったら読み込み直す。入力の途中の文は保存していないので、文が入っている間は待つ。
 
 declare const __TAILII_WEB_VERSION__: string | undefined;
+declare const __TAILII_WEB_BUILD_ID__: string | undefined;
 
 /** この画面をビルドしたときの版。開発サーバーとテストでは undefined（食い違いを見ない）。 */
 export const clientVersion: string | undefined =
   typeof __TAILII_WEB_VERSION__ === "string" ? __TAILII_WEB_VERSION__ : undefined;
 
+/** この画面のビルド識別子。同一 version の再ビルドも PWA 復帰時に検知する。 */
+export const clientBuildId: string | undefined =
+  typeof __TAILII_WEB_BUILD_ID__ === "string" ? __TAILII_WEB_BUILD_ID__ : undefined;
+
 const reloadedKey = "tailii.web.reloadedFor";
+const preloadReloadKey = "tailii.web.preloadReloadAt";
 const RETRY_MS = 30_000;
 
 export interface ReloadEnvironment {
   clientVersion: string | undefined;
+  clientBuildId?: string | undefined;
   /** 入力の途中の文があるか。 */
   hasUnsavedInput: () => boolean;
   isHidden: () => boolean;
@@ -29,6 +36,7 @@ function browserEnvironment(): ReloadEnvironment {
   try { storage = globalThis.sessionStorage; } catch { storage = undefined; }
   return {
     clientVersion,
+    clientBuildId,
     hasUnsavedInput: () => [...document.querySelectorAll<HTMLTextAreaElement | HTMLInputElement>(
       "textarea, input[type='text'], input:not([type])",
     )].some(field => field.value.trim() !== ""),
@@ -79,18 +87,87 @@ export function createVersionReloader(environment: ReloadEnvironment = browserEn
   return {
     /** 読み込み直しを待っているか。 */
     pending: () => wanted !== undefined,
-    observe(serverVersion: string | undefined): void {
-      if (!environment.clientVersion || !serverVersion || serverVersion === environment.clientVersion) {
+    observe(serverVersion: string | undefined, serverBuildId?: string): void {
+      const versionChanged = Boolean(environment.clientVersion && serverVersion && serverVersion !== environment.clientVersion);
+      const buildChanged = Boolean(environment.clientBuildId && serverBuildId && serverBuildId !== environment.clientBuildId);
+      if (!versionChanged && !buildChanged) {
         wanted = undefined;
         settle();
         return;
       }
+      const targetToken = serverBuildId || serverVersion;
+      if (!targetToken) return;
       let already: string | null | undefined;
       try { already = environment.storage?.getItem(reloadedKey); } catch { already = undefined; }
-      if (already === serverVersion) return;
-      wanted = serverVersion;
+      if (already === targetToken) return;
+      wanted = targetToken;
       attempt();
     },
     dispose: () => { wanted = undefined; settle(); },
+  };
+}
+
+/**
+ * PWA の前面復帰時（visibilitychange / bfcache pageshow）に `/health` を no-store で照会し、
+ * 新しいビルドへ切り替わっていればリロードする。また動的チャンクの 404（`vite:preloadError`）でも 1 回だけ復帰する。
+ */
+export function installPwaUpdateHooks(
+  observe: (serverVersion: string | undefined, serverBuildId?: string) => void,
+): () => void {
+  if (typeof window === "undefined" || typeof document === "undefined") return () => {};
+  let inFlight = false;
+  let lastCheckAt = 0;
+
+  const checkHealth = () => {
+    if (!clientVersion && !clientBuildId) return;
+    const now = Date.now();
+    if (inFlight || now - lastCheckAt < 5_000) return;
+    inFlight = true;
+    lastCheckAt = now;
+    void fetch("/health", { cache: "no-store" })
+      .then(res => res.ok ? res.json() : undefined)
+      .then((data: { version?: unknown; buildId?: unknown } | undefined) => {
+        if (!data) return;
+        const version = typeof data.version === "string" ? data.version : undefined;
+        const buildId = typeof data.buildId === "string" ? data.buildId : undefined;
+        observe(version, buildId);
+      })
+      .catch(() => undefined)
+      .finally(() => { inFlight = false; });
+  };
+
+  const onVisibility = () => {
+    if (document.visibilityState === "visible") checkHealth();
+  };
+  const onPageShow = (event: PageTransitionEvent) => {
+    if (event.persisted) checkHealth();
+  };
+  const onPreloadError = (event: Event) => {
+    // オフライン時の読み込み失敗でページ全体を飛ばさない。
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+    // 更新直後に古い遅延読み込みチャンクが 404 になった場合、10 秒に 1 回を上限に最新へリロードする。
+    let canReload = false;
+    try {
+      const prev = Number(sessionStorage.getItem(preloadReloadKey) ?? "0");
+      if (Date.now() - prev < 10_000) return;
+      sessionStorage.setItem(preloadReloadKey, String(Date.now()));
+      canReload = true;
+    } catch {
+      // sessionStorage が使えない環境では無限ループを避け、/health 照会で更新確認できたときだけ切り替える。
+      checkHealth();
+      return;
+    }
+    if (!canReload) return;
+    event.preventDefault();
+    location.reload();
+  };
+
+  document.addEventListener("visibilitychange", onVisibility);
+  window.addEventListener("pageshow", onPageShow);
+  window.addEventListener("vite:preloadError", onPreloadError);
+  return () => {
+    document.removeEventListener("visibilitychange", onVisibility);
+    window.removeEventListener("pageshow", onPageShow);
+    window.removeEventListener("vite:preloadError", onPreloadError);
   };
 }

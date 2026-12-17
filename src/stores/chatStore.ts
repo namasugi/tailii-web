@@ -1,6 +1,11 @@
 import { createSignal } from "solid-js";
 import { t } from "../i18n/locale";
 import { uploadChatFile, type ChatInlineImage, type ChatUploadResult } from "../domain/chatAttachments";
+import {
+  INITIAL_HISTORY_PAGE_SIZE,
+  OLDER_HISTORY_PAGE_SIZE,
+  type ChatReadingPosition,
+} from "../domain/chatHistoryWindow";
 import { ChatTimeline, type ChatRow } from "../domain/chatTimeline";
 import { apiAgentError, initialApiAgentConfig, matchesApiAgentStatus } from "../domain/apiAgent";
 import type { ApiAgentRouteSwitchResult, ApiAgentRouteSwitchWork } from "../domain/apiAgentHandoff";
@@ -12,6 +17,7 @@ import type { ControlMessage, Decision, MessageOf, QuestionAnswer, SessionInfo }
 import { WireRequestError, type WsClient } from "../protocol/wsClient";
 import { createDemoWorkflow } from "../protocol/demoData";
 import { createReviewStore, visibleChatText, type ReviewOptions } from "./reviewStore";
+import { chatLogPersistSignature, getSharedPwaDataCache, type PwaDataCache } from "./pwaDataCache";
 import { createSessionSettingsStore } from "./sessionSettingsStore";
 import { createWorkflowProgressStore } from "./workflowProgressStore";
 
@@ -19,25 +25,56 @@ type Approval = MessageOf<"approval_request">;
 type Prompt = MessageOf<"question_prompt">;
 type ChatLink = "offline" | "connecting" | "ready" | "stopped" | "failed";
 type Anchor = Pick<MessageOf<"history_page_request">, "beforeStreamId" | "beforeToolId">;
+
+export interface ChatLiveActivity {
+  active: boolean;
+  phase: "thinking" | "tool" | "responding";
+  startedAt?: number;
+  lastEventAt?: number;
+  lastToolLabel?: string;
+  toolCount: number;
+}
+
+const idleLiveActivity: ChatLiveActivity = { active: false, phase: "thinking", toolCount: 0 };
 type Conversation = {
   item: SessionListItem;
   timeline: ChatTimeline;
   session?: string;
   resumeName?: string;
   anchor?: Anchor;
+  unresolvableAnchors: Set<string>;
+  hasMoreHost: boolean;
   checkpoint?: number;
   expectedId?: string;
   attached: boolean;
   demoPage: number;
+  endpoint?: string;
+  hydratePromise?: Promise<void>;
+  lastPersistedSignature?: string;
 };
 
-const pageSize = 30;
+export interface ChatStoreOptions extends ReviewOptions {
+  dataCache?: PwaDataCache;
+}
+
 const replayOverlapMs = 5_000;
+const maxUnresolvableAnchors = 16;
+const maxCachedConversations = 20;
+const replaySafetyTimeoutMs = 15_000;
+const persistDebounceMs = 500;
+
+function anchorKey(anchor: Anchor): string {
+  return anchor.beforeStreamId !== undefined ? `s:${anchor.beforeStreamId}` : `t:${anchor.beforeToolId ?? ""}`;
+}
 
 export function createChatStore(socket: () => WsClient | undefined, version: () => number,
   isDemo: () => boolean, register: (item: SessionListItem) => void,
   demoClearPending: (item: SessionListItem, id: string, kind: "approval" | "question") => void,
-  reviewOptions: ReviewOptions = {}, onDemoApiStatus?: (status: ApiAgentStatus) => void) {
+  reviewOptions: ChatStoreOptions = {}, onDemoApiStatus?: (status: ApiAgentStatus) => void,
+  onLocalSend?: (item: SessionListItem) => void) {
+  const dataCache = reviewOptions.dataCache ?? getSharedPwaDataCache();
+  const cacheEndpoint = () => reviewOptions.endpoint?.() ?? "";
+  const persistTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let current: Conversation | undefined;
   let heldEvents: ControlMessage[] | undefined;
   let attaching = false;
@@ -54,6 +91,10 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
   let routeSwitch: { conversation: Conversation; lostRuntime: boolean } | undefined;
   const demoConversations = new Map<string, Conversation>();
   const demoApiStatuses = new Map<string, ApiAgentStatus>();
+  const cachedConversations = new Map<string, Conversation>();
+  const scrollPositions = new Map<string, ChatReadingPosition>();
+  let replayingInitialHistory = false;
+  let replaySafetyTimer: ReturnType<typeof setTimeout> | undefined;
   type CodexTurnSnapshot = ReturnType<typeof settings.codexTurn>;
   type QueuedInitialMessage = { text: string; clientId: string; uncertain?: boolean; error?: string; codexTurn?: CodexTurnSnapshot; wireText?: string };
   const pendingInitialMessages = new Map<string, QueuedInitialMessage>();
@@ -65,6 +106,8 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
   const setLink = (next: ChatLink) => { linkValue = next; setLinkSignal(next); };
   const [hasMore, setHasMore] = createSignal(false);
   const [loadingMore, setLoadingMore] = createSignal(false);
+  const [historyLoading, setHistoryLoading] = createSignal(false);
+  const [localSendSeq, setLocalSendSeq] = createSignal(0);
   const [sending, setSending] = createSignal(false);
   const [answering, setAnswering] = createSignal<string>();
   const [deciding, setDeciding] = createSignal<string>();
@@ -72,6 +115,8 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
   const [question, setQuestion] = createSignal<Prompt>();
   const [preview, setPreview] = createSignal<MessageOf<"pane_preview">>();
   const [previewFresh, setPreviewFresh] = createSignal(false);
+  const [liveActivity, setLiveActivity] = createSignal<ChatLiveActivity>(idleLiveActivity);
+  const turnToolIds = new Set<string>();
   const [apiStatus, setApiStatus] = createSignal<ApiAgentStatus>();
   const [apiStatusFresh, setApiStatusFreshSignal] = createSignal(false);
   const setApiStatusFresh = (next: boolean) => { apiStatusFreshValue = next; setApiStatusFreshSignal(next); };
@@ -104,7 +149,46 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
   let batchingTimeline = false;
   let batchDirty = false;
 
-  function publishNow(conversation: Conversation): void {
+  function cancelPersist(key: string): void {
+    const timer = persistTimers.get(key);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      persistTimers.delete(key);
+    }
+  }
+
+  function persistNow(conversation: Conversation): void {
+    const key = conversation.item.key;
+    cancelPersist(key);
+    if (isDemo() || !dataCache.enabled) return;
+    const ep = conversation.endpoint ?? cacheEndpoint();
+    if (!ep || ep === "demo") return;
+    if (!conversation.attached && conversation.checkpoint === undefined) return;
+    const list = conversation.timeline.list();
+    const signature = chatLogPersistSignature(list, conversation.checkpoint, conversation.hasMoreHost);
+    if (!signature || signature === conversation.lastPersistedSignature) return;
+    conversation.lastPersistedSignature = signature;
+    void dataCache.saveChatLog(ep, key, {
+      rows: list,
+      checkpoint: conversation.checkpoint,
+      hasMoreHost: conversation.hasMoreHost,
+    });
+  }
+
+  function schedulePersist(conversation: Conversation): void {
+    if (isDemo() || !dataCache.enabled) return;
+    const ep = conversation.endpoint ?? cacheEndpoint();
+    if (!ep || ep === "demo") return;
+    if (!conversation.attached && conversation.checkpoint === undefined) return;
+    const key = conversation.item.key;
+    cancelPersist(key);
+    persistTimers.set(key, setTimeout(() => {
+      persistTimers.delete(key);
+      persistNow(conversation);
+    }, persistDebounceMs));
+  }
+
+  function publishNow(conversation: Conversation, persist = true): void {
     if (publishRaf !== undefined) {
       cancelAnimationFrame(publishRaf);
       publishRaf = undefined;
@@ -115,6 +199,7 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
       const text = visibleChatText(row.text);
       return text === row.text ? row : { ...row, text };
     }));
+    if (persist) schedulePersist(conversation);
   }
 
   function publish(conversation: Conversation, defer = false): void {
@@ -135,6 +220,8 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
   function clearLiveEvidence(): void {
     previewSequence = -1;
     cliProcessing = undefined;
+    turnToolIds.clear();
+    setLiveActivity(idleLiveActivity);
     setPreviewFresh(false);
     setApiStatusFresh(false);
     setApiPreparation(undefined);
@@ -146,6 +233,83 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
     clearedPendingIds.clear();
   }
 
+  function clearReplayGate(): void {
+    if (replaySafetyTimer !== undefined) {
+      clearTimeout(replaySafetyTimer);
+      replaySafetyTimer = undefined;
+    }
+    replayingInitialHistory = false;
+    setHistoryLoading(false);
+  }
+
+  function cacheConversation(conversation: Conversation): void {
+    if (isDemo() || (!conversation.attached && conversation.checkpoint === undefined)) return;
+    cachedConversations.delete(conversation.item.key);
+    cachedConversations.set(conversation.item.key, conversation);
+    while (cachedConversations.size > maxCachedConversations) {
+      const oldest = cachedConversations.keys().next().value;
+      if (oldest === undefined) break;
+      cachedConversations.delete(oldest);
+      scrollPositions.delete(oldest);
+    }
+  }
+
+  function scrollPosition(key: string): ChatReadingPosition | undefined {
+    return scrollPositions.get(key);
+  }
+
+  function rememberScrollPosition(key: string, position: ChatReadingPosition | undefined): void {
+    if (position) scrollPositions.set(key, position);
+    else scrollPositions.delete(key);
+  }
+
+  /** 新規会話の仮キー（sessionId === sessionName）が正式な会話 ID へ確定したとき、状態とキャッシュを移す。 */
+  function adoptSessionIdentity(oldKey: string, nextItem: SessionListItem): void {
+    if (!oldKey || oldKey === nextItem.key) return;
+    const cached = cachedConversations.get(oldKey);
+    if (cached) {
+      cachedConversations.delete(oldKey);
+      cached.item = nextItem;
+      if (nextItem.sessionId !== nextItem.sessionName) cached.expectedId = nextItem.sessionId;
+      cachedConversations.set(nextItem.key, cached);
+    }
+    const savedScroll = scrollPositions.get(oldKey);
+    if (savedScroll) {
+      scrollPositions.delete(oldKey);
+      scrollPositions.set(nextItem.key, savedScroll);
+    }
+    const sendToken = inFlightSends.get(oldKey);
+    if (sendToken) {
+      inFlightSends.delete(oldKey);
+      inFlightSends.set(nextItem.key, sendToken);
+    }
+    const initialMsg = pendingInitialMessages.get(oldKey);
+    if (initialMsg) {
+      pendingInitialMessages.delete(oldKey);
+      pendingInitialMessages.set(nextItem.key, initialMsg);
+    }
+    if (pendingRetryMeta?.conversationKey === oldKey) {
+      pendingRetryMeta = { ...pendingRetryMeta, conversationKey: nextItem.key };
+    }
+    if (current && (current.item.key === oldKey || (current.session && current.session === nextItem.sessionName && current.item.agent === nextItem.agent))) {
+      current.item = nextItem;
+      if (nextItem.sessionId !== nextItem.sessionName) current.expectedId = nextItem.sessionId;
+      settings.select(nextItem, isDemo());
+    }
+    cancelPersist(oldKey);
+    const ep = cacheEndpoint();
+    if (!isDemo() && dataCache.enabled && ep && ep !== "demo") {
+      void dataCache.deleteChatLog(ep, oldKey);
+      if (current?.item.key === nextItem.key) {
+        current.lastPersistedSignature = undefined;
+        schedulePersist(current);
+      } else if (cached) {
+        cached.lastPersistedSignature = undefined;
+        schedulePersist(cached);
+      }
+    }
+  }
+
   function leave(): void {
     if (publishRaf !== undefined) {
       cancelAnimationFrame(publishRaf);
@@ -154,11 +318,18 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
     pendingPublishConversation = undefined;
     const conversation = current;
     const client = socket();
+    if (conversation) {
+      conversation.timeline.resetPartialStreams();
+      persistNow(conversation);
+      conversation.attached = false;
+      cacheConversation(conversation);
+    }
     current = undefined;
     routeSwitch = undefined;
     setSwitchingRoute(false);
     heldEvents = undefined;
     attaching = false;
+    clearReplayGate();
     generation++;
     if (conversation?.session && client) idle(client, conversation.session);
     review.reset();
@@ -191,17 +362,20 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
     return error instanceof Error ? error.message : String(error);
   }
 
-  function disconnected(): void {
+  function disconnected(persist = true): void {
     review.disconnected();
     settings.disconnected();
     workflow.reset();
     generation++;
     heldEvents = undefined;
     attaching = false;
+    clearReplayGate();
     if (current) {
-      current.attached = false;
       current.timeline.resetPartialStreams();
-      publish(current);
+      if (persist) persistNow(current);
+      current.attached = false;
+      if (persist) publish(current);
+      else publishNow(current, false);
     }
     setLink("offline");
     setLoadingMore(false);
@@ -265,6 +439,7 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
     attaching = true;
     setError(undefined);
     setLink("connecting");
+    if (conversation.timeline.list().length === 0) setHistoryLoading(true);
     try {
       if (conversation.item.api && explicit && resumeApiConfig) {
         conversation.resumeName ??= conversation.session ?? newSessionName();
@@ -319,10 +494,14 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
 
       const name = conversation.session;
       if (!name) throw new Error(t("接続した会話の識別子を確認できませんでした。", "Could not verify the connected conversation identifier."));
+      if (conversation.hydratePromise) {
+        await conversation.hydratePromise;
+        if (!valid()) return;
+      }
       const previousCheckpoint = conversation.checkpoint;
       let newest: MessageOf<"history_page_response"> | undefined;
       if (conversation.item.agent !== "agy" && previousCheckpoint === undefined) {
-        const reply = await client.request({ type: "history_page_request", v: version(), id: client.makeId(), name, limit: pageSize },
+        const reply = await client.request({ type: "history_page_request", v: version(), id: client.makeId(), name, limit: INITIAL_HISTORY_PAGE_SIZE },
           undefined, { accept: value => value.type === "history_page_response" }).catch(() => undefined);
         if (!valid()) return;
         if (reply?.type === "history_page_response") newest = reply;
@@ -366,8 +545,12 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
       if (newest) {
         conversation.anchor = conversation.timeline.addPage(newest.lines, "recent");
         conversation.checkpoint = newest.hostNowMs;
-        setHasMore(newest.hasMore && !!conversation.anchor);
+        conversation.hasMoreHost = newest.hasMore && !!(conversation.timeline.oldestAnchor(conversation.unresolvableAnchors) ?? conversation.anchor);
+        setHasMore(conversation.hasMoreHost);
+        clearReplayGate();
         publish(conversation);
+      } else if (previousCheckpoint !== undefined) {
+        clearReplayGate();
       }
       conversation.attached = true;
       setLink("ready");
@@ -382,9 +565,14 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
       } finally {
         batchingTimeline = false;
       }
-      if (batchDirty) {
+      if (!replayingInitialHistory) {
+        setHistoryLoading(false);
+        if (batchDirty) {
+          batchDirty = false;
+          publish(conversation);
+        }
+      } else {
         batchDirty = false;
-        publish(conversation);
       }
       flushInitialMessage();
       return true;
@@ -392,12 +580,13 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
       if (!valid()) return;
       heldEvents = undefined;
       conversation.attached = false;
+      clearReplayGate();
       if (conversation.session) idle(client, conversation.session);
       const stopped = resumeApiConfig !== undefined || error instanceof WireRequestError && error.code === "api_agent_stopped";
       setLink(stopped ? "stopped" : "failed");
       setError(message(error));
     } finally {
-      if (valid()) { attaching = false; setApiPreparation(undefined); }
+      if (valid()) { attaching = false; setApiPreparation(undefined); if (!replayingInitialHistory) setHistoryLoading(false); }
     }
   }
 
@@ -421,11 +610,58 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
     demoFrame?: MessageOf<"pane_preview">): void {
     if (current?.item.key === item.key) return;
     leave();
-    current = { item, session: item.sessionName, timeline: new ChatTimeline(), attached: false, demoPage: 0 };
+    const cachedLive = !isDemo() ? cachedConversations.get(item.key) : undefined;
+    if (cachedLive) {
+      cachedLive.item = item;
+      cachedLive.session = item.sessionName;
+      cachedLive.attached = false;
+      current = cachedLive;
+    } else {
+      current = {
+        item,
+        session: item.sessionName,
+        timeline: new ChatTimeline(),
+        unresolvableAnchors: new Set(),
+        hasMoreHost: false,
+        attached: false,
+        demoPage: 0,
+        endpoint: !isDemo() ? cacheEndpoint() : undefined,
+      };
+    }
     setSending(inFlightSends.has(item.key));
     settings.select(item, isDemo());
     review.select(item);
     if (!isDemo()) {
+      if (cachedLive) {
+        setHasMore(cachedLive.hasMoreHost);
+        publishNow(cachedLive, false);
+      } else if (dataCache.enabled) {
+        const ep = cacheEndpoint();
+        if (ep && ep !== "demo") {
+          const target = current;
+          const promise = dataCache.loadChatLog(ep, item.key).then(cached => {
+            if (target.hydratePromise !== promise) return;
+            target.hydratePromise = undefined;
+            if (!cached || cached.rows.length === 0 || current !== target) return;
+            if (target.timeline.list().length > 0) return;
+            target.timeline.restoreRows(cached.rows);
+            if (cached.checkpoint !== undefined) target.checkpoint = cached.checkpoint;
+            target.hasMoreHost = cached.hasMoreHost;
+            target.anchor = target.timeline.oldestAnchor(target.unresolvableAnchors);
+            target.lastPersistedSignature = chatLogPersistSignature(
+              target.timeline.list(),
+              target.checkpoint,
+              target.hasMoreHost,
+            );
+            setHasMore(target.hasMoreHost);
+            setHistoryLoading(false);
+            publishNow(target, false);
+          }).catch(() => {
+            if (target.hydratePromise === promise) target.hydratePromise = undefined;
+          });
+          target.hydratePromise = promise;
+        }
+      }
       if (socket()) void attach();
       return;
     }
@@ -478,21 +714,41 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
     }
     const name = conversation.session;
     const client = socket();
-    if (!client || !name || !conversation.anchor) return;
+    let targetAnchor = conversation.timeline.oldestAnchor(conversation.unresolvableAnchors) ?? conversation.anchor;
+    if (!client || !name || !targetAnchor) return;
     const epoch = generation;
     setLoadingMore(true);
     setError(undefined);
     try {
-      const reply = await client.request({ type: "history_page_request", v: version(), id: client.makeId(), name,
-        limit: pageSize, ...conversation.anchor }, 25_000, { accept: value => value.type === "history_page_response" });
-      if (current !== conversation || generation !== epoch || reply.type !== "history_page_response") return;
-      if (reply.anchorMissing) {
-        throw new Error(t("読み込みの続きが見つかりません。会話を開き直してください。", "Could not find the continuation point. Please reopen the conversation."));
+      while (targetAnchor) {
+        const reply = await client.request({ type: "history_page_request", v: version(), id: client.makeId(), name,
+          limit: OLDER_HISTORY_PAGE_SIZE, ...targetAnchor }, 25_000, { accept: value => value.type === "history_page_response" });
+        if (current !== conversation || generation !== epoch || reply.type !== "history_page_response") return;
+        if (reply.anchorMissing) {
+          conversation.unresolvableAnchors.add(anchorKey(targetAnchor));
+          if (conversation.unresolvableAnchors.size > maxUnresolvableAnchors) {
+            conversation.hasMoreHost = false;
+            setHasMore(false);
+            return;
+          }
+          const nextAnchor = conversation.timeline.oldestAnchor(conversation.unresolvableAnchors);
+          if (!nextAnchor || anchorKey(nextAnchor) === anchorKey(targetAnchor)) {
+            conversation.hasMoreHost = false;
+            setHasMore(false);
+            return;
+          }
+          targetAnchor = nextAnchor;
+          continue;
+        }
+        const pageAnchor = conversation.timeline.addPage(reply.lines, "older");
+        const nextOldest = conversation.timeline.oldestAnchor(conversation.unresolvableAnchors) ?? pageAnchor;
+        const advanced = !!nextOldest && anchorKey(nextOldest) !== anchorKey(targetAnchor);
+        conversation.anchor = nextOldest;
+        conversation.hasMoreHost = reply.hasMore && advanced;
+        setHasMore(conversation.hasMoreHost);
+        publish(conversation);
+        return;
       }
-      const anchor = conversation.timeline.addPage(reply.lines, "older");
-      setHasMore(reply.hasMore && !!anchor && JSON.stringify(anchor) !== JSON.stringify(conversation.anchor));
-      conversation.anchor = anchor;
-      publish(conversation);
     } catch (error) {
       if (current === conversation && generation === epoch) setError(message(error));
     } finally {
@@ -540,6 +796,13 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
       if (!event.active) {
         setPreview(undefined);
         setPreviewFresh(false);
+        turnToolIds.clear();
+        setLiveActivity(idleLiveActivity);
+      } else {
+        const now = Date.now();
+        setLiveActivity(prev => prev.active
+          ? { ...prev, lastEventAt: now }
+          : { active: true, phase: "thinking", startedAt: prev.startedAt ?? now, lastEventAt: now, toolCount: turnToolIds.size });
       }
       return;
     }
@@ -555,7 +818,13 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
       return;
     }
     settings.receive(event);
-    if (workflow.ingest(event)) return;
+    if (workflow.ingest(event)) {
+      if (!replayingInitialHistory && !batchingTimeline) {
+        const now = Date.now();
+        setLiveActivity(prev => prev.active ? { ...prev, lastEventAt: now } : prev);
+      }
+      return;
+    }
     switch (event.type) {
       case "pane_preview":
         if (!conversation.item.api && event.seq >= previewSequence) {
@@ -599,7 +868,68 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
         if (event.kind === "approval") setApprovals(items => items.filter(item => item.id !== event.id));
         break;
       default:
+        if (event.type === "chat_output" && event.streamId === "pc:history-begin") {
+          if (conversation.checkpoint === undefined && conversation.timeline.list().length === 0) {
+            replayingInitialHistory = true;
+            setHistoryLoading(true);
+            if (replaySafetyTimer !== undefined) clearTimeout(replaySafetyTimer);
+            const safetyEpoch = generation;
+            replaySafetyTimer = setTimeout(() => {
+              if (current !== conversation || generation !== safetyEpoch || !replayingInitialHistory) return;
+              clearReplayGate();
+              publish(conversation);
+            }, replaySafetyTimeoutMs);
+          }
+          break;
+        }
+        if (event.type === "chat_output" && (event.streamId === "pc:history-done" || event.streamId === "pc:history-cancelled")) {
+          let checkpointUpdated = false;
+          if (event.streamId === "pc:history-done") {
+            const parsedHostMs = Number(event.text.trim());
+            if (Number.isSafeInteger(parsedHostMs) && parsedHostMs > 0 && conversation.checkpoint !== parsedHostMs) {
+              conversation.checkpoint = parsedHostMs;
+              checkpointUpdated = true;
+            }
+          }
+          if (replayingInitialHistory) {
+            clearReplayGate();
+            if (event.streamId === "pc:history-done") {
+              conversation.hasMoreHost = false;
+              setHasMore(false);
+            }
+            if (batchingTimeline) batchDirty = true;
+            else publish(conversation);
+          } else if (checkpointUpdated) {
+            schedulePersist(conversation);
+          }
+          break;
+        }
         if (conversation.timeline.receive(event)) {
+          if (replayingInitialHistory) break;
+          if (!batchingTimeline) {
+            const now = Date.now();
+            if (event.type === "tool_activity") {
+              turnToolIds.add(event.activity.id);
+              const label = event.activity.label || event.activity.name;
+              setLiveActivity(prev => ({
+                active: prev.active || cliProcessing === true,
+                phase: "tool",
+                startedAt: prev.startedAt ?? now,
+                lastEventAt: now,
+                lastToolLabel: label,
+                toolCount: turnToolIds.size,
+              }));
+            } else if (event.type === "chat_output" && event.role === "assistant" && !event.streamId.startsWith("pc:")) {
+              setLiveActivity(prev => ({
+                ...prev,
+                active: prev.active || cliProcessing === true || !event.eof,
+                phase: event.eof ? "thinking" : "responding",
+                startedAt: prev.startedAt ?? now,
+                lastEventAt: now,
+              }));
+            }
+          }
+          if (historyLoading()) setHistoryLoading(false);
           if (batchingTimeline) batchDirty = true;
           else publish(conversation, event.type === "chat_output" && !event.eof);
         }
@@ -715,7 +1045,7 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
       const item = options.item;
       if (isDemo()) {
         const demoConv: Conversation = demoConversations.get(item.key)
-          ?? { item, session: item.sessionName, timeline: new ChatTimeline(), attached: false, demoPage: 0 };
+          ?? { item, session: item.sessionName, timeline: new ChatTimeline(), unresolvableAnchors: new Set(), hasMoreHost: false, attached: false, demoPage: 0 };
         demoOutput(demoConv, `demo-user-${Date.now()}`, "user", trimmed);
         demoOutput(demoConv, `demo-reply-${Date.now()}`, "assistant", t("受け取りました。", "Received."));
         demoConversations.set(item.key, demoConv);
@@ -771,17 +1101,30 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
   }
 
   function resetEndpoint(): void {
+    for (const timer of persistTimers.values()) clearTimeout(timer);
+    persistTimers.clear();
     leave();
+    cachedConversations.clear();
+    scrollPositions.clear();
     inFlightSends.clear();
     pendingInitialMessages.clear();
     pendingRetryMeta = undefined;
   }
 
   function clearCache(key: string): void {
+    cancelPersist(key);
+    const ep = cacheEndpoint();
+    if (!isDemo() && dataCache.enabled && ep && ep !== "demo") {
+      void dataCache.deleteChatLog(ep, key);
+    }
     demoConversations.delete(key);
     demoApiStatuses.delete(key);
+    cachedConversations.delete(key);
+    scrollPositions.delete(key);
     pendingInitialMessages.delete(key);
     if (current?.item.key === key) {
+      current.hydratePromise = undefined;
+      current.lastPersistedSignature = undefined;
       const target = current.item;
       const sessionName = current.session;
       if (sessionName) pendingInitialMessages.delete(`session:${sessionName}`);
@@ -792,11 +1135,13 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
       }
       const client = socket();
       if (sessionName && client) idle(client, sessionName);
-      disconnected();
+      disconnected(false);
       if (current?.item.key === key) {
         workflow.reset();
         current.timeline = new ChatTimeline();
         current.anchor = undefined;
+        current.unresolvableAnchors.clear();
+        current.hasMoreHost = false;
         current.checkpoint = undefined;
         current.demoPage = 0;
         setHasMore(false);
@@ -836,6 +1181,8 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
     if (conversation.item.api && (!apiStatusFreshValue || !latestApiStatus || latestApiStatus.state === "stopping")) return false;
     setError(undefined);
     setOutcome(undefined);
+    setLocalSendSeq(seq => seq + 1);
+    onLocalSend?.(conversation.item);
     if (isDemo()) {
       const id = newSessionName();
       if (conversation.item.api && latestApiStatus) {
@@ -889,6 +1236,12 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
             : reply.error || t("送信できませんでした。", "Could not send message."));
         }
         return false;
+      }
+      if (showingConversation() && !conversation.item.api) {
+        const now = Date.now();
+        setLiveActivity(prev => prev.active
+          ? { ...prev, lastEventAt: now }
+          : { active: true, phase: "thinking", startedAt: now, lastEventAt: now, toolCount: turnToolIds.size });
       }
       return true;
     } catch (error) {
@@ -964,6 +1317,8 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
     if (action === "sendNow" && (state.sendNowAvailable !== true || !state.queued || approvals().length || question())) return;
     setError(undefined);
     setOutcome(undefined);
+    setLocalSendSeq(seq => seq + 1);
+    onLocalSend?.(conversation.item);
     if (isDemo()) {
       const result: ApiAgentStatus = { ...state, state: "idle", queued: 0, progress: undefined,
         outcome: action === "interrupt" ? "interrupted" : "success" };
@@ -1091,6 +1446,8 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
     if (!conversation || !approval || deciding() || link() !== "ready" || routeSwitch) return;
     setError(undefined);
     setOutcome(undefined);
+    setLocalSendSeq(seq => seq + 1);
+    onLocalSend?.(conversation.item);
     if (isDemo()) {
       setApprovals(items => items.filter(item => item.id !== id));
       demoClearPending(conversation.item, id, "approval");
@@ -1122,6 +1479,8 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
     if (!conversation || question()?.id !== id || answering() || link() !== "ready" || routeSwitch) return;
     setError(undefined);
     setOutcome(undefined);
+    setLocalSendSeq(seq => seq + 1);
+    onLocalSend?.(conversation.item);
     if (isDemo()) {
       setQuestion(undefined);
       demoClearPending(conversation.item, id, "question");
@@ -1149,7 +1508,9 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
     }
   }
 
-  return { rows, link, hasMore, loadingMore, preview, previewFresh, approvals, question, sending, answering, deciding, error, outcome, review, settings, workflow,
+  return { rows, link, hasMore, loadingMore, historyLoading, localSendSeq, liveActivity,
+    scrollPosition, rememberScrollPosition, adoptSessionIdentity,
+    preview, previewFresh, approvals, question, sending, answering, deciding, error, outcome, review, settings, workflow,
     apiStatus, apiStatusFresh, apiConfiguring, apiAction, apiPreparation, apiRestore, configureApi, runApiAction, rememberDemoApiConfig, seedDemoApiStatus,
     switchApiRoute, switchingRoute, uploadAttachment, queueInitialMessage, resetEndpoint, clearCache,
     open, leave, receive, attach, disconnected, syncRuntime, older, send, decide, answer };

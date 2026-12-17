@@ -1,5 +1,6 @@
 import { render } from "@solidjs/web";
 import { App } from "./components/App";
+import { installPwaUpdateHooks } from "./domain/webVersion";
 import { syncDocumentLang, t } from "./i18n/locale";
 import { trackPressOrigin } from "./motion/origin";
 import { bindPressFeedback } from "./motion/press";
@@ -25,10 +26,14 @@ const store = createAppStore(demoStorage && {
   createSocket: () => { throw new Error(t("確認カードのデモはホストへ接続できません。", "Review card demo cannot connect to a host.")); },
 });
 const dispose = render(() => <App store={store} />, root);
+const stopPwaUpdateHooks = installPwaUpdateHooks((serverVersion, serverBuildId) => {
+  store.observeWebBuild(serverVersion, serverBuildId);
+});
 store.start();
 
 if (import.meta.hot) {
   import.meta.hot.dispose(() => {
+    stopPwaUpdateHooks();
     dispose();
     store.dispose();
     stopPressOrigin();
