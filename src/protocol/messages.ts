@@ -100,6 +100,10 @@ export interface RemotePendingSnapshotItem {
 }
 
 export type ChatRole = "assistant" | "user" | "system";
+export interface ChatToolTodo {
+  content: string;
+  status: string;
+}
 export interface ChatTool {
   id: string;
   name: string;
@@ -117,6 +121,10 @@ export interface ChatTool {
     oldStringTruncated?: boolean;
     newStringTruncated?: boolean;
   };
+  todos?: ChatToolTodo[];
+  denial?: string;
+  outcome?: "completed" | "unverified" | "failed" | "connection_failed";
+  reviewDeckId?: string;
 }
 
 export interface Question {
@@ -481,7 +489,7 @@ export type ControlMessage =
   | { type: "approval_decision"; v: number; id: string; session: string; decision: Decision }
   | { type: "approval_decision_result"; v: number; id: string; session: string; status: "applied" | "stale" }
   | { type: "web_approval_closed"; v: number; session: string }
-  | { type: "session_processing_state"; v: number; session: string; active: boolean }
+  | { type: "session_processing_state"; v: number; session: string; active: boolean; startedAtMs?: number }
   | { type: "session_liveness_event"; v: number; session: string; alive: boolean }
   | {
       type: "pane_preview"; v: number; session: string; seq: number; active: boolean; text: string;

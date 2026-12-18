@@ -170,7 +170,14 @@ export function createAppStore(options: StoreOptions = {}) {
     demoConfirmation = kind === "approval" ? "question" : "complete";
     showDemoConfirmation();
     publishList();
-  }, { endpoint: () => endpoint, storage, hostSupports: () => hello()?.reviewCards === 1 }, status => {
+  }, {
+    endpoint: () => endpoint,
+    storage,
+    hostSupports: () => hello()?.reviewCards === 1,
+    livePreviewFor: (session) => activity.previewFor(session),
+    processingStartedAtFor: (session) => activity.processingStartedAtFor(session),
+    markProcessingStarted: (session, atMs) => activity.markProcessingStarted(session, atMs),
+  }, status => {
     if (demoMode && applyActivity(status)) publishList();
   }, item => {
     // 新規会話の初回送信など、正式タイトルがまだ確定していない会話は一覧を自動更新して追う。

@@ -1,6 +1,6 @@
 .wp-overlay {
   position: fixed;
-  inset: 0;
+  inset: var(--tailii-app-top, 0px) 0 auto;
   margin: 0 auto;
   padding: var(--safe-top, 0px) 0 0;
   border: 0;

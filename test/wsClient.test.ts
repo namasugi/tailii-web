@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ACCOUNT_USAGE_SCOPES, type AccountUsageResponse, type ControlMessage, type MessageOf } from "../src/protocol/messages";
-import { fetchAccountUsage, resolveDefaultWsUrl, WsClient, type SocketLike } from "../src/protocol/wsClient";
+import { decodeWireMessage, fetchAccountUsage, resolveDefaultWsUrl, WsClient, type SocketLike } from "../src/protocol/wsClient";
 import { createAppStore } from "../src/stores/appStore";
 
 class TestSocket implements SocketLike {
@@ -195,6 +195,124 @@ describe("ホストへの WebSocket 接続", () => {
     current().fail();
     expect(onUnrecoveredError).toHaveBeenCalledTimes(1);
     client.disconnect();
+  });
+
+  it("フラット形式と入れ子形式の tool_activity・subagent_node・startedAtMs 付き session_processing_state をデコードする", () => {
+    const flatTodo = JSON.stringify({
+      type: "tool_activity", v: 1, id: "toolu-todo", name: "TodoWrite", label: "Todoを更新しました",
+      todos: [
+        { content: "実装する", status: "completed" },
+        { content: "テストする", status: "in_progress" },
+        { content: "デプロイする", status: "pending" },
+      ],
+    });
+    expect(decodeWireMessage(flatTodo)).toEqual({
+      type: "tool_activity", v: 1,
+      activity: {
+        id: "toolu-todo", name: "TodoWrite", label: "Todoを更新しました",
+        todos: [
+          { content: "実装する", status: "completed" },
+          { content: "テストする", status: "in_progress" },
+          { content: "デプロイする", status: "pending" },
+        ],
+      },
+    });
+
+    const flatEdit = JSON.stringify({
+      addedLines: 2,
+      diff: { newString: "let x = 2", newStringTruncated: false, oldString: "let x = 1", oldStringTruncated: false },
+      file: "/project/App.ts",
+      id: "toolu-edit",
+      label: "編集済み App.ts",
+      name: "Edit",
+      removedLines: 1,
+      type: "tool_activity",
+      v: 1,
+    });
+    expect(decodeWireMessage(flatEdit)).toEqual({
+      type: "tool_activity", v: 1,
+      activity: {
+        id: "toolu-edit", name: "Edit", label: "編集済み App.ts",
+        file: "/project/App.ts", addedLines: 2, removedLines: 1,
+        diff: { oldString: "let x = 1", newString: "let x = 2", oldStringTruncated: false, newStringTruncated: false },
+      },
+    });
+
+    const flatSendFiles = JSON.stringify({
+      description: "報告書", descriptionTruncated: false, file: "/tmp/report.pdf",
+      files: ["/tmp/report.pdf", "/tmp/data.csv"], id: "toolu-send",
+      label: "ファイルを送信 report.pdf ほか1件", name: "SendUserFile", type: "tool_activity", v: 1,
+    });
+    expect(decodeWireMessage(flatSendFiles)).toEqual({
+      type: "tool_activity", v: 1,
+      activity: {
+        id: "toolu-send", name: "SendUserFile", label: "ファイルを送信 report.pdf ほか1件",
+        description: "報告書", file: "/tmp/report.pdf", files: ["/tmp/report.pdf", "/tmp/data.csv"],
+      },
+    });
+
+    const flatArtifactAndDenial = JSON.stringify({
+      description: "ガイド", descriptionTruncated: false, file: "/tmp/guide.html",
+      id: "toolu-art", label: "Artifact を公開 guide.html", name: "Artifact",
+      url: "https://example.invalid/artifact/1", denial: "user-rejected", outcome: "failed",
+      reviewDeckId: "deck-1", type: "tool_activity", v: 1,
+    });
+    expect(decodeWireMessage(flatArtifactAndDenial)).toEqual({
+      type: "tool_activity", v: 1,
+      activity: {
+        id: "toolu-art", name: "Artifact", label: "Artifact を公開 guide.html",
+        description: "ガイド", file: "/tmp/guide.html", url: "https://example.invalid/artifact/1",
+        denial: "user-rejected", outcome: "failed", reviewDeckId: "deck-1",
+      },
+    });
+
+    // 入れ子形式（ユニットテスト/モック互換）も引き続き受理する
+    const nested = JSON.stringify({
+      type: "tool_activity", v: 2, activity: { id: "t-nested", name: "Bash", label: "npm test", command: "npm test" },
+    });
+    expect(decodeWireMessage(nested)).toEqual({
+      type: "tool_activity", v: 2, activity: { id: "t-nested", name: "Bash", label: "npm test", command: "npm test" },
+    });
+
+    // ライブ WebSocket 受信経路でもフラット tool_activity が正規化されて届く
+    const { client, current, onMessage } = setup();
+    current().open();
+    current().raw(flatTodo + "\n");
+    expect(onMessage.mock.calls.at(-1)?.[0]).toEqual({
+      type: "tool_activity", v: 1,
+      activity: {
+        id: "toolu-todo", name: "TodoWrite", label: "Todoを更新しました",
+        todos: [
+          { content: "実装する", status: "completed" },
+          { content: "テストする", status: "in_progress" },
+          { content: "デプロイする", status: "pending" },
+        ],
+      },
+    });
+    client.disconnect();
+
+    // golden 相当の subagent_node（agent / command / codex_exec / effort / exitCode / startTs）
+    const subagentFrames = [
+      { agentType: "general-purpose", depth: 1, label: "Search specs", model: "claude-opus-5", nodeId: "a1", parentNodeId: "root", status: "running", toolUseId: "tu1", ts: 1783016361453, type: "subagent_node", v: 2 },
+      { agentType: "Bash", command: "npm test", depth: 2, exitCode: 1, kind: "command", label: "npm test", nodeId: "b1", parentNodeId: "a1", startTs: 1791681600000, status: "error", toolUseId: "tu2", ts: 1791681672000, type: "subagent_node", v: 2 },
+      { agentType: "Codex", currentActivity: null, depth: 1, effort: "xhigh", kind: "codex_exec", label: "Codex task", model: "gpt-6.1-sol", nodeId: "codex-exec:1", parentNodeId: "root", startTs: 1794377923777, status: "completed", toolUseId: "tu3", ts: 1794378078851, type: "subagent_node", v: 2 },
+    ];
+    for (const frame of subagentFrames) {
+      expect(decodeWireMessage(JSON.stringify(frame))).toEqual(frame);
+    }
+
+    // session_processing_state の startedAtMs 検証
+    expect(decodeWireMessage(JSON.stringify({
+      type: "session_processing_state", v: 2, session: "work", active: true, startedAtMs: 1_780_000_000_000,
+    }))).toEqual({
+      type: "session_processing_state", v: 2, session: "work", active: true, startedAtMs: 1_780_000_000_000,
+    });
+    expect(decodeWireMessage(JSON.stringify({
+      type: "session_processing_state", v: 2, session: "work", active: true, startedAtMs: -5,
+    }))).toBeUndefined();
+    expect(decodeWireMessage(JSON.stringify({
+      type: "session_processing_state", v: 2, session: "work", active: true, startedAtMs: "bad",
+    }))).toBeUndefined();
   });
 });
 

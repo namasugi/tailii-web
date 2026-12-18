@@ -43,6 +43,18 @@ html:has(.app-shell), body:has(.app-shell) {
   overscroll-behavior: none;
   touch-action: pan-x pan-y;
 }
+html:has(.app-shell),
+body:has(.app-shell),
+.app-shell,
+.app-main,
+.app-chat-pane,
+.app-plane,
+.session-results-list,
+.sheet,
+.sheet-body,
+.chat-tape {
+  overscroll-behavior-x: none;
+}
 /* スクロールする子要素にも効かせ、画像の描画面の touch-action は個別指定を優先する。 */
 :where(.app-shell, .app-shell *, .sheet, .sheet *) { touch-action: pan-x pan-y; }
 :where([data-swipe-dismiss="sheet"]:not([data-in-pane])),
@@ -65,8 +77,20 @@ button:focus-visible, input:focus-visible, a:focus-visible {
   outline: 2px solid var(--ok);
   outline-offset: -2px;
 }
-:root[data-tailii-pointer] :is(.app-header button, .sheet-actions button, .session-settings-trigger, .app-bottom-action button, .filter-tab, .filter-toggle, .kyubi-pose-switch):focus-visible {
+:root[data-tailii-pointer] :is(.app-header button, [data-sheet-header] button, .sheet-actions button, .session-settings-trigger, .app-bottom-action button, .app-bottom-action.direct-api-entry .direct-api-entry-button, .filter-tab, .filter-toggle, .kyubi-pose-switch, .session-row, .session-row button, .tail-slot, .approval-strip):focus-visible {
   outline: none;
+}
+@media (hover: none) and (pointer: coarse) {
+  :root:not([data-tailii-focus-input="keyboard"]) :is(.app-header button, [data-sheet-header] button, .sheet-actions button, .session-settings-trigger, .app-bottom-action button, .app-bottom-action.direct-api-entry .direct-api-entry-button, .filter-tab, .filter-toggle, .kyubi-pose-switch, .session-row, .session-row button, .tail-slot, .approval-strip):focus-visible {
+    outline: none;
+  }
+}
+@media (forced-colors: active) {
+  :root[data-tailii-pointer] :is(.app-header button, [data-sheet-header] button, .sheet-actions button, .session-settings-trigger, .app-bottom-action button, .app-bottom-action.direct-api-entry .direct-api-entry-button, .filter-tab, .filter-toggle, .session-row, .session-row button, .tail-slot, .approval-strip):focus-visible,
+  :root:not([data-tailii-focus-input="keyboard"]) :is(.app-header button, [data-sheet-header] button, .sheet-actions button, .session-settings-trigger, .app-bottom-action button, .app-bottom-action.direct-api-entry .direct-api-entry-button, .filter-tab, .filter-toggle, .session-row, .session-row button, .tail-slot, .approval-strip):focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
 }
 input:not([type="radio"]) {
   min-height: 44px;
@@ -564,6 +588,18 @@ body:has(.sheet[open]:not([data-in-pane], [data-motion="exit"], [data-morph][dat
 :root[data-tailii-pointer] .kyubi-character:has(.kyubi-pose-switch:focus-visible)::after {
   display: none;
 }
+@media (hover: none) and (pointer: coarse) {
+  :root:not([data-tailii-focus-input="keyboard"]) .kyubi-character:has(.kyubi-pose-switch:focus-visible)::after {
+    display: none;
+  }
+}
+@media (forced-colors: active) {
+  :root[data-tailii-pointer] .kyubi-character:has(.kyubi-pose-switch:focus-visible)::after,
+  :root:not([data-tailii-focus-input="keyboard"]) .kyubi-character:has(.kyubi-pose-switch:focus-visible)::after {
+    display: block;
+    outline-color: Highlight;
+  }
+}
 .kyubi-display[data-stance="lie"] .kyubi-character:has(.kyubi-pose-switch:focus-visible)::after {
   inset-inline: 0;
   bottom: var(--kyubi-control-trim);
@@ -816,7 +852,7 @@ button.approval-strip:focus-visible { outline-color: var(--bg); }
   --sheet-over-x: -2px;
   --sheet-over-y: 0px;
   position: fixed;
-  inset: 0;
+  inset: var(--tailii-app-top, 0px) 0 auto;
   margin: 0 auto;
   width: min(100%, 460px);
   max-width: none;

@@ -1,8 +1,11 @@
 import type { ChatRow } from "../domain/chatTimeline";
 
 export const PWA_CACHE_DB_NAME = "tailii-web-cache";
-/** 3: 記録に概算バイト数を持たせ、合計サイズの上限で追い出す（版 2 以前の記録は移行時に捨てる）。 */
-export const PWA_CACHE_SCHEMA_VERSION = 3;
+/**
+ * 3: 記録に概算バイト数を持たせ、合計サイズの上限で追い出す（版 2 以前の記録は移行時に捨てる）。
+ * 4: フラット形式の tool_activity（TodoWrite 等）と整形済みピア行を含めて取り直すため、版 3 以前の会話ログキャッシュを破棄する。
+ */
+export const PWA_CACHE_SCHEMA_VERSION = 4;
 export const PWA_CHAT_LOG_TTL_MS = 3 * 24 * 60 * 60 * 1000;
 export const PWA_CHAT_LOG_MAX_ROWS = 300;
 export const PWA_CHAT_LOG_MAX_CONVERSATIONS = 50;
@@ -166,7 +169,7 @@ function validEndpoint(endpoint: string): boolean {
 
 /** 確定済みの会話行だけを末尾から上限件数まで抽出する（配信中の未確定テキストは保存しない）。 */
 export function sanitizeChatRowsForCache(rows: readonly ChatRow[]): ChatRow[] {
-  const finalized = rows.filter(row => row.kind !== "text" || (row.eof && row.text.length > 0));
+  const finalized = rows.filter(row => row.kind !== "text" || (row.eof && (row.text.length > 0 || row.peer !== undefined)));
   return finalized.length > PWA_CHAT_LOG_MAX_ROWS
     ? finalized.slice(finalized.length - PWA_CHAT_LOG_MAX_ROWS)
     : finalized.slice();
@@ -182,15 +185,15 @@ export function chatLogPersistSignature(
   let last: ChatRow | undefined;
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i]!;
-    if (row.kind === "text" && (!row.eof || !row.text)) continue;
+    if (row.kind === "text" && (!row.eof || (!row.text && !row.peer))) continue;
     finalizedCount += 1;
     last = row;
   }
   if (!last || finalizedCount === 0) return undefined;
   const tailMeta = last.kind === "text"
-    ? `${last.id}:${last.text.length}`
+    ? `${last.id}:${last.text.length}:${last.peer?.kind ?? ""}`
     : last.kind === "tool"
-      ? `${last.id}:${last.tool.command?.length ?? 0}:${last.tool.diff?.newString?.length ?? 0}:${last.tool.addedLines ?? 0}:${last.tool.removedLines ?? 0}`
+      ? `${last.id}:${last.tool.command?.length ?? 0}:${last.tool.diff?.newString?.length ?? 0}:${last.tool.addedLines ?? 0}:${last.tool.removedLines ?? 0}:${last.tool.todos?.map(todo => todo.status[0] ?? "").join("") ?? ""}:${last.tool.denial ?? ""}`
       : last.id;
   return `${finalizedCount}|${last.kind}:${tailMeta}|${checkpoint ?? ""}|${hasMoreHost ? 1 : 0}`;
 }
@@ -477,8 +480,8 @@ export function createPwaDataCache(
             ? tx?.objectStore(name)
             : db.createObjectStore(name, { keyPath: ["endpoint", secondKey] });
           if (!store) return;
-          // 版 2 以前の記録はバイト数を持たず合計から漏れるので捨てる（ホストから取り直せる）。
-          if (existed && event.oldVersion < 3) store.clear();
+          // 版 3 以前の記録はフラット tool_activity 等が欠落しているため捨てる（ホストから取り直せる）。
+          if (existed && event.oldVersion < PWA_CACHE_SCHEMA_VERSION) store.clear();
           if (!store.indexNames.contains("endpoint")) store.createIndex("endpoint", "endpoint");
           if (!store.indexNames.contains("endpoint_savedAt")) {
             store.createIndex("endpoint_savedAt", ["endpoint", "savedAt"]);

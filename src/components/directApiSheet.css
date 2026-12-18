@@ -130,6 +130,21 @@
   outline: 2px solid var(--direct-api-accent);
   outline-offset: -2px;
 }
+:root[data-tailii-pointer] .direct-api-sheet [data-sheet-header] button:focus-visible {
+  outline: none;
+}
+@media (hover: none) and (pointer: coarse) {
+  :root:not([data-tailii-focus-input="keyboard"]) .direct-api-sheet [data-sheet-header] button:focus-visible {
+    outline: none;
+  }
+}
+@media (forced-colors: active) {
+  :root[data-tailii-pointer] .direct-api-sheet [data-sheet-header] button:focus-visible,
+  :root:not([data-tailii-focus-input="keyboard"]) .direct-api-sheet [data-sheet-header] button:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}
 @media (hover: hover) {
   .direct-api-sheet :is(.direct-api-icon-button, .direct-api-button, .direct-api-views button):not(:disabled):hover {
     background: var(--surface-live);

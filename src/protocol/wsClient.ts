@@ -5,8 +5,11 @@ import {
   type AccountUsageScope,
   type ApiUsageCredentials,
   type ChannelHello,
+  type ChatTool,
+  type ChatToolTodo,
   type ControlMessage,
   type ControlMessageType,
+  type MessageOf,
 } from "./messages";
 import { isReviewCardsWireMessage } from "./reviewCardsWire";
 import { apiAgentWireTypes, isApiAgentWireMessage, isApiAgentWireType, validApiAgentConfig } from "./apiAgentWire";
@@ -188,6 +191,74 @@ function nonnegativeInteger(value: unknown): boolean {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
+function optionalFiniteNumber(record: Record<string, unknown>, ...fields: string[]): boolean {
+  return fields.every(field => record[field] === undefined || (typeof record[field] === "number" && Number.isFinite(record[field])));
+}
+
+const TOOL_OUTCOMES = new Set(["completed", "unverified", "failed", "connection_failed"]);
+
+function isToolDiff(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return optionalText(value, "oldString", "newString")
+    && (value.oldStringTruncated === undefined || typeof value.oldStringTruncated === "boolean")
+    && (value.newStringTruncated === undefined || typeof value.newStringTruncated === "boolean");
+}
+
+function isChatToolRecord(value: unknown): value is Record<string, unknown> {
+  if (!isRecord(value)) return false;
+  return hasText(value, "id", "name", "label")
+    && optionalText(value, "file", "command", "description", "url", "denial", "reviewDeckId")
+    && (value.outcome === undefined || (typeof value.outcome === "string" && TOOL_OUTCOMES.has(value.outcome)))
+    && optionalFiniteNumber(value, "addedLines", "removedLines")
+    && (value.files === undefined || textArray(value.files))
+    && (value.diff === undefined || isToolDiff(value.diff))
+    && (value.todos === undefined || (Array.isArray(value.todos) && value.todos.every(todo => hasText(todo, "content", "status"))));
+}
+
+function extractChatTool(source: Record<string, unknown>): ChatTool {
+  const tool: ChatTool = {
+    id: source.id as string,
+    name: source.name as string,
+    label: source.label as string,
+  };
+  if (typeof source.file === "string") tool.file = source.file;
+  if (typeof source.command === "string") tool.command = source.command;
+  if (typeof source.description === "string") tool.description = source.description;
+  if (typeof source.url === "string") tool.url = source.url;
+  if (Array.isArray(source.files)) tool.files = source.files as string[];
+  if (typeof source.addedLines === "number") tool.addedLines = source.addedLines;
+  if (typeof source.removedLines === "number") tool.removedLines = source.removedLines;
+  if (isRecord(source.diff)) {
+    const diff: NonNullable<ChatTool["diff"]> = {};
+    if (typeof source.diff.oldString === "string") diff.oldString = source.diff.oldString;
+    if (typeof source.diff.newString === "string") diff.newString = source.diff.newString;
+    if (typeof source.diff.oldStringTruncated === "boolean") diff.oldStringTruncated = source.diff.oldStringTruncated;
+    if (typeof source.diff.newStringTruncated === "boolean") diff.newStringTruncated = source.diff.newStringTruncated;
+    tool.diff = diff;
+  }
+  if (Array.isArray(source.todos)) {
+    tool.todos = (source.todos as Record<string, unknown>[]).map(
+      (todo): ChatToolTodo => ({ content: todo.content as string, status: todo.status as string }),
+    );
+  }
+  if (typeof source.denial === "string") tool.denial = source.denial;
+  if (typeof source.outcome === "string" && TOOL_OUTCOMES.has(source.outcome)) {
+    tool.outcome = source.outcome as ChatTool["outcome"];
+  }
+  if (typeof source.reviewDeckId === "string") tool.reviewDeckId = source.reviewDeckId;
+  return tool;
+}
+
+function normalizeToolActivity(value: Record<string, unknown>): MessageOf<"tool_activity"> | undefined {
+  const source = value.activity !== undefined ? value.activity : value;
+  if (!isChatToolRecord(source)) return undefined;
+  return {
+    type: "tool_activity",
+    v: value.v as number,
+    activity: extractChatTool(source),
+  };
+}
+
 function wireMessage(value: unknown): value is ControlMessage {
   if (!isRecord(value) || !MESSAGE_TYPES.has(value.type as ControlMessageType) || !Number.isInteger(value.v)) return false;
   if (isApiAgentWireType(value.type)) return isApiAgentWireMessage(value);
@@ -253,8 +324,7 @@ function wireMessage(value: unknown): value is ControlMessage {
     case "chat_stream_alias":
       return hasText(value, "streamId") && textArray(value.aliasStreamIds);
     case "tool_activity":
-      return hasText(value.activity, "id", "name", "label") && isRecord(value.activity)
-        && optionalText(value.activity, "file", "command", "description");
+      return isChatToolRecord(value.activity !== undefined ? value.activity : value);
     case "chat_send_result":
       return hasText(value, "id") && optionalText(value, "error") && (value.status === "accepted" || value.status === "duplicate" || value.status === "failed");
     case "codex_turn_start_result":
@@ -303,7 +373,8 @@ function wireMessage(value: unknown): value is ControlMessage {
     case "pane_preview":
       return hasText(value, "session", "text") && nonnegativeInteger(value.seq) && typeof value.active === "boolean" && optionalText(value, "mode");
     case "session_processing_state":
-      return hasText(value, "session") && typeof value.active === "boolean";
+      return hasText(value, "session") && typeof value.active === "boolean"
+        && (value.startedAtMs === undefined || (typeof value.startedAtMs === "number" && Number.isFinite(value.startedAtMs) && value.startedAtMs > 0));
     case "session_liveness_event":
       return hasText(value, "session") && typeof value.alive === "boolean";
     case "session_agent_counts":
@@ -319,8 +390,8 @@ function wireMessage(value: unknown): value is ControlMessage {
         && (value.model === undefined || value.model === null || typeof value.model === "string")
         && (value.effort === undefined || value.effort === null || typeof value.effort === "string")
         && (value.command === undefined || typeof value.command === "string")
-        && (value.exitCode === undefined || typeof value.exitCode === "number")
-        && (value.startTs === undefined || typeof value.startTs === "number");
+        && (value.exitCode === undefined || (typeof value.exitCode === "number" && Number.isFinite(value.exitCode)))
+        && (value.startTs === undefined || (typeof value.startTs === "number" && Number.isFinite(value.startTs)));
     case "subagent_transcript_response":
       return hasText(value, "id", "nodeId") && Array.isArray(value.entries)
         && value.entries.every(entry => isRecord(entry)
@@ -363,9 +434,14 @@ function wireMessage(value: unknown): value is ControlMessage {
   }
 }
 
-export function decodeWireMessage(line: string): ControlMessage | undefined {
-  const value = decodeJSON(line);
+export function normalizeWireMessage(value: unknown): ControlMessage | undefined {
+  if (!isRecord(value) || !MESSAGE_TYPES.has(value.type as ControlMessageType) || !Number.isInteger(value.v)) return undefined;
+  if (value.type === "tool_activity") return normalizeToolActivity(value);
   return wireMessage(value) ? value : undefined;
+}
+
+export function decodeWireMessage(line: string): ControlMessage | undefined {
+  return normalizeWireMessage(decodeJSON(line));
 }
 
 export class WsClient {
@@ -572,16 +648,18 @@ export class WsClient {
       if (!line.trim() && !this.fragment) continue;
       // 完全なフレームを優先する。前の壊れた断片が次の正常なフレームを巻き込まないようにする。
       const standalone = decodeJSON(line);
-      if (wireMessage(standalone)) {
+      const standaloneMessage = normalizeWireMessage(standalone);
+      if (standaloneMessage) {
         this.fragment = "";
-        deliver(standalone);
+        deliver(standaloneMessage);
         continue;
       }
       const joined = this.fragment + line;
       const value = this.fragment ? decodeJSON(joined) : standalone;
       this.fragment = "";
-      if (wireMessage(value)) {
-        deliver(value);
+      const normalized = normalizeWireMessage(value);
+      if (normalized) {
+        deliver(normalized);
       } else if (value === undefined && index === lines.length - 1) {
         // 改行のある壊れた行は持ち越さない。
         if (joined.length <= MAX_FRAGMENT_LENGTH && joined.trimStart().startsWith("{")) this.fragment = joined;

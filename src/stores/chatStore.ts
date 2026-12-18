@@ -55,6 +55,9 @@ type Conversation = {
 
 export interface ChatStoreOptions extends ReviewOptions {
   dataCache?: PwaDataCache;
+  livePreviewFor?: (session: string) => MessageOf<"pane_preview"> | undefined;
+  processingStartedAtFor?: (session: string) => number | undefined;
+  markProcessingStarted?: (session: string, atMs?: number) => void;
 }
 
 const replayOverlapMs = 5_000;
@@ -117,6 +120,24 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
   const [previewFresh, setPreviewFresh] = createSignal(false);
   const [liveActivity, setLiveActivity] = createSignal<ChatLiveActivity>(idleLiveActivity);
   const turnToolIds = new Set<string>();
+  const liveActivities = new Map<string, { activity: ChatLiveActivity; toolIds: Set<string> }>();
+
+  function updateLiveActivity(
+    session: string | undefined,
+    updater: (prev: ChatLiveActivity) => ChatLiveActivity,
+  ): void {
+    setLiveActivity(prev => {
+      const next = updater(prev);
+      if (session) {
+        if (next.active) {
+          liveActivities.set(session, { activity: next, toolIds: new Set(turnToolIds) });
+        } else {
+          liveActivities.delete(session);
+        }
+      }
+      return next;
+    });
+  }
   const [apiStatus, setApiStatus] = createSignal<ApiAgentStatus>();
   const [apiStatusFresh, setApiStatusFreshSignal] = createSignal(false);
   const setApiStatusFresh = (next: boolean) => { apiStatusFreshValue = next; setApiStatusFreshSignal(next); };
@@ -195,7 +216,7 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
     }
     pendingPublishConversation = undefined;
     setRows(conversation.timeline.list().map(row => {
-      if (row.kind !== "text" || row.role !== "user") return row;
+      if (row.kind !== "text" || row.role !== "user" || row.peer) return row;
       const text = visibleChatText(row.text);
       return text === row.text ? row : { ...row, text };
     }));
@@ -632,6 +653,38 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
     settings.select(item, isDemo());
     review.select(item);
     if (!isDemo()) {
+      if (item.sessionName && !item.api) {
+        const seededPreview = reviewOptions.livePreviewFor?.(item.sessionName);
+        if (seededPreview && (seededPreview.active || !item.busy)) {
+          previewSequence = seededPreview.seq;
+          setPreview(seededPreview);
+          setPreviewFresh(true);
+        }
+        const saved = liveActivities.get(item.sessionName);
+        const trackedStart = reviewOptions.processingStartedAtFor?.(item.sessionName);
+        if (!item.busy) {
+          if (saved) liveActivities.delete(item.sessionName);
+        } else if (saved) {
+          turnToolIds.clear();
+          for (const id of saved.toolIds) turnToolIds.add(id);
+          const startedAt = trackedStart ?? saved.activity.startedAt;
+          const restored: ChatLiveActivity = {
+            ...saved.activity,
+            ...(startedAt !== undefined ? { startedAt } : {}),
+          };
+          liveActivities.set(item.sessionName, { activity: restored, toolIds: new Set(turnToolIds) });
+          setLiveActivity(restored);
+        } else {
+          const initial: ChatLiveActivity = {
+            active: true,
+            phase: "thinking",
+            ...(trackedStart !== undefined ? { startedAt: trackedStart } : {}),
+            toolCount: 0,
+          };
+          liveActivities.set(item.sessionName, { activity: initial, toolIds: new Set() });
+          setLiveActivity(initial);
+        }
+      }
       if (cachedLive) {
         setHasMore(cachedLive.hasMoreHost);
         publishNow(cachedLive, false);
@@ -791,22 +844,58 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
       void receiveReviewChange(event);
       return;
     }
+    if (event.type === "session_processing_state") {
+      if (!event.active) {
+        liveActivities.delete(event.session);
+      } else if (event.startedAtMs !== undefined) {
+        const saved = liveActivities.get(event.session);
+        if (saved) {
+          const startedAt = Math.min(event.startedAtMs, Date.now());
+          liveActivities.set(event.session, { ...saved, activity: { ...saved.activity, startedAt } });
+        }
+      }
+    } else if (event.type === "session_liveness_event" && !event.alive) {
+      liveActivities.delete(event.session);
+    }
     const conversation = current;
     if (!conversation) return;
     const session = conversation.session;
     if ("session" in event && event.session !== session) return;
     if (event.type === "session_processing_state" && !conversation.item.api) {
+      const wasCliProcessing = cliProcessing;
       cliProcessing = event.active;
       if (!event.active) {
         setPreview(undefined);
         setPreviewFresh(false);
         turnToolIds.clear();
+        if (session) liveActivities.delete(session);
         setLiveActivity(idleLiveActivity);
       } else {
         const now = Date.now();
-        setLiveActivity(prev => prev.active
-          ? { ...prev, lastEventAt: now }
-          : { active: true, phase: "thinking", startedAt: prev.startedAt ?? now, lastEventAt: now, toolCount: turnToolIds.size });
+        const trackedStart = session ? reviewOptions.processingStartedAtFor?.(session) : undefined;
+        const resolvedStart = event.startedAtMs !== undefined
+          ? Math.min(event.startedAtMs, now)
+          : undefined;
+        if (session && resolvedStart === undefined && trackedStart === undefined && wasCliProcessing === false) {
+          reviewOptions.markProcessingStarted?.(session, now);
+        }
+        updateLiveActivity(session, prev => {
+          const startedAt = resolvedStart ?? prev.startedAt ?? trackedStart
+            ?? (wasCliProcessing === false ? now : undefined);
+          if (prev.active) {
+            return {
+              ...prev,
+              ...(startedAt !== undefined ? { startedAt } : {}),
+            };
+          }
+          return {
+            active: true,
+            phase: "thinking",
+            ...(startedAt !== undefined ? { startedAt } : {}),
+            ...(prev.lastEventAt !== undefined ? { lastEventAt: prev.lastEventAt } : {}),
+            toolCount: turnToolIds.size,
+          };
+        });
       }
       return;
     }
@@ -825,7 +914,7 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
     if (workflow.ingest(event)) {
       if (!replayingInitialHistory && !batchingTimeline) {
         const now = Date.now();
-        setLiveActivity(prev => prev.active ? { ...prev, lastEventAt: now } : prev);
+        updateLiveActivity(session, prev => prev.active ? { ...prev, lastEventAt: now } : prev);
       }
       return;
     }
@@ -912,25 +1001,32 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
           if (replayingInitialHistory) break;
           if (!batchingTimeline) {
             const now = Date.now();
+            const trackedStart = session ? reviewOptions.processingStartedAtFor?.(session) : undefined;
             if (event.type === "tool_activity") {
               turnToolIds.add(event.activity.id);
               const label = event.activity.label || event.activity.name;
-              setLiveActivity(prev => ({
-                active: prev.active || cliProcessing === true,
-                phase: "tool",
-                startedAt: prev.startedAt ?? now,
-                lastEventAt: now,
-                lastToolLabel: label,
-                toolCount: turnToolIds.size,
-              }));
+              updateLiveActivity(session, prev => {
+                const startedAt = prev.startedAt ?? trackedStart;
+                return {
+                  active: prev.active || cliProcessing === true,
+                  phase: "tool",
+                  ...(startedAt !== undefined ? { startedAt } : {}),
+                  lastEventAt: now,
+                  lastToolLabel: label,
+                  toolCount: turnToolIds.size,
+                };
+              });
             } else if (event.type === "chat_output" && event.role === "assistant" && !event.streamId.startsWith("pc:")) {
-              setLiveActivity(prev => ({
-                ...prev,
-                active: prev.active || cliProcessing === true || !event.eof,
-                phase: event.eof ? "thinking" : "responding",
-                startedAt: prev.startedAt ?? now,
-                lastEventAt: now,
-              }));
+              updateLiveActivity(session, prev => {
+                const startedAt = prev.startedAt ?? trackedStart;
+                return {
+                  ...prev,
+                  active: prev.active || cliProcessing === true || !event.eof,
+                  phase: event.eof ? "thinking" : "responding",
+                  ...(startedAt !== undefined ? { startedAt } : {}),
+                  lastEventAt: now,
+                };
+              });
             }
           }
           if (historyLoading()) setHistoryLoading(false);
@@ -976,7 +1072,7 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
       // タイムアウトやホスト側 failed（Codex 配信不明含む）の初回発言は自動再送せず、
       // タイムライン未反映なら入力欄へ戻し、手動再送時に元の clientId + explicitRetry を再利用する。
       const alreadyInTimeline = conversation.timeline.list().some(
-        row => row.kind === "text" && row.role === "user" && visibleChatText(row.text).trim() === queued.text,
+        row => row.kind === "text" && row.role === "user" && !row.peer && visibleChatText(row.text).trim() === queued.text,
       );
       if (!alreadyInTimeline) {
         pendingRetryMeta = {
@@ -1108,6 +1204,7 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
     for (const timer of persistTimers.values()) clearTimeout(timer);
     persistTimers.clear();
     leave();
+    liveActivities.clear();
     cachedConversations.clear();
     scrollPositions.clear();
     inFlightSends.clear();
@@ -1241,11 +1338,18 @@ export function createChatStore(socket: () => WsClient | undefined, version: () 
         }
         return false;
       }
-      if (showingConversation() && !conversation.item.api) {
+      if (!conversation.item.api) {
         const now = Date.now();
-        setLiveActivity(prev => prev.active
-          ? { ...prev, lastEventAt: now }
-          : { active: true, phase: "thinking", startedAt: now, lastEventAt: now, toolCount: turnToolIds.size });
+        reviewOptions.markProcessingStarted?.(session, now);
+        if (showingConversation()) {
+          const trackedStart = reviewOptions.processingStartedAtFor?.(session);
+          updateLiveActivity(session, prev => {
+            const startedAt = prev.startedAt ?? trackedStart ?? now;
+            return prev.active
+              ? { ...prev, startedAt, lastEventAt: now }
+              : { active: true, phase: "thinking", startedAt, lastEventAt: now, toolCount: turnToolIds.size };
+          });
+        }
       }
       return true;
     } catch (error) {

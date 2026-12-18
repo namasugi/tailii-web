@@ -1,6 +1,56 @@
 export const sheetEdgeSwipeWidth = 36;
 const bezelBlockWidth = 8;
 const minBezelX = -8;
+const browserEdgeExcludedSelector = [
+  "button",
+  "input",
+  "textarea",
+  "label",
+  "select",
+  "a",
+  "summary",
+  "[contenteditable]",
+  "pre",
+  ".md-table-wrap",
+  ".diff-lines",
+  ".filter-tab-ribbon",
+  ".usage-dial",
+  ".image-preview-canvas",
+  ".review-drawing-viewport",
+  "[data-sheet-no-swipe]",
+].join(", ");
+
+function resolveTargetElement(target: EventTarget | null): Element | null {
+  if (typeof Element !== "undefined" && target instanceof Element) return target;
+  if (typeof Node !== "undefined" && target instanceof Node) return target.parentElement;
+  return null;
+}
+
+export function bindBrowserEdgeGuard(doc: Document = document, win: Window = window): () => void {
+  function touchStart(event: TouchEvent): void {
+    const touch = event.touches[0];
+    if (!touch || event.touches.length !== 1 || !event.cancelable || event.defaultPrevented) return;
+    if (win.visualViewport && Math.abs(win.visualViewport.scale - 1) >= 0.02) return;
+    if (doc.getSelection?.()?.isCollapsed === false) return;
+    const target = resolveTargetElement(event.target);
+    if (!target) return;
+    const mobileWidth = win.matchMedia?.("(max-width: 760px)").matches ?? false;
+    const inAppSurface = Boolean(target.closest(".app-shell, dialog[open]"));
+    const standalone = (win.matchMedia?.("(display-mode: standalone)").matches ?? false)
+      || (win.navigator as { standalone?: boolean } | undefined)?.standalone === true;
+    const edge = mobileWidth && inAppSurface ? (standalone ? 4 : 8) : 18;
+    const x = touch.clientX;
+    if (x >= edge && x <= win.innerWidth - edge) return;
+    if (target.closest(browserEdgeExcludedSelector)) return;
+    event.preventDefault();
+  }
+
+  const activeCapture: AddEventListenerOptions = { capture: true, passive: false };
+  doc.addEventListener("touchstart", touchStart, activeCapture);
+  return () => {
+    doc.removeEventListener("touchstart", touchStart, activeCapture);
+  };
+}
 
 export interface SheetEdgeSwipeGuard {
   canSwipe: () => boolean;
@@ -21,10 +71,10 @@ export function bindSheetEdgeSwipe(
 
   function touchStart(event: TouchEvent): void {
     const touch = event.touches[0];
-    const target = event.target;
+    const target = resolveTargetElement(event.target);
     const insideEdge = !!touch && event.touches.length === 1
       && touch.clientX >= minBezelX && touch.clientX < sheetEdgeSwipeWidth
-      && target instanceof Element && target.closest("dialog") === dialog;
+      && !!target && target.closest("dialog") === dialog;
     if (!insideEdge) {
       start = undefined;
       return;

@@ -10,7 +10,7 @@ export type ChatDisplayRow =
 const EDIT_TOOLS = new Set(["Edit", "MultiEdit", "Write", "NotebookEdit", "edit_file", "write_file", "apply_patch"]);
 const READ_TOOLS = new Set(["Read", "Grep", "Glob", "LS", "read_file", "list_dir", "grep_search", "find_by_name"]);
 const COMMAND_TOOLS = new Set(["Bash", "run_command", "Shell", "exec_command"]);
-const TODO_TOOLS = new Set(["TodoWrite", "update_steps"]);
+const TODO_TOOLS = new Set(["TodoWrite", "update_steps", "TaskCreate", "TaskUpdate"]);
 
 export interface ToolGroupSummary {
   text: string;

@@ -14,8 +14,9 @@ import type { ImageGalleryItem } from "../stores/imagePreviewStore";
 import type { MediaTrack } from "../stores/mediaPlayerStore";
 import { createMinimizeStore, type MinimizedKind } from "../stores/minimizeStore";
 import { ApiIcon } from "./ApiIcon";
-import { createConversationHistory } from "./conversationHistory";
+import { bindFocusInput } from "./focusInput";
 import { bindKeyboardDragDismiss } from "./keyboardDragDismiss";
+import { createKeyboardViewport, resolveSplitLayout } from "./keyboardViewport";
 import { KyubiStageSlot, type KyubiStageProps } from "./KyubiStageSlot";
 import { createLazyPreview, createPreviewRequests } from "./lazyPreview";
 import type { MinimizedItemSummary } from "./MinimizedDock";
@@ -24,6 +25,7 @@ import { SessionListSection } from "./SessionListSection";
 import { recoveryLabels } from "./sessionRecovery";
 import { isSheetBackgroundVisible, Sheet } from "./Sheet";
 import { SheetContext, type SheetReveal } from "./sheetContext";
+import { bindBrowserEdgeGuard } from "./sheetEdgeSwipe";
 import { withViewTransition } from "./viewTransition";
 import { elementOrigin } from "../motion/origin";
 import { announceTailOpen } from "../motion/tailOrigin";
@@ -182,20 +184,20 @@ export function App(props: { store: AppStore }) {
   let insertPathToChat: ((path: string) => void) | undefined;
   const apiPending = createMemo(() => apiSnapshot().conversations.filter(thread => thread.turns.some(turn => turn.state === "running")).length);
   const apiWaiting = () => !store.demo() && !apiSnapshot().available;
-  const detailHistory = createConversationHistory(window, () => {
+  const closeDetail = () => {
+    if (!detailOpen()) return;
     invalidatePreviewRequests();
     resetGitDiff();
     setDetailOpen(false);
     store.closeDetail();
     void audio.playSfx("sheetClose");
-  });
+  };
   const [newSession, setNewSession] = createSignal<"closed" | "open" | "background">("closed");
   const [authOpen, setAuthOpen] = createSignal(false);
   const [pinCue, setPinCue] = createSignal<KyubiStageProps["pinCue"]>();
   let sidebar!: HTMLDivElement;
   let revealTails: SheetReveal | undefined;
   const sheetContext = {
-    registerHistory: detailHistory.registerSheet,
     revealBackground: (phase: Parameters<SheetReveal>[0]) => revealTails?.(phase),
   };
   let noticesPane!: HTMLDivElement;
@@ -217,12 +219,30 @@ export function App(props: { store: AppStore }) {
   });
   const usageHot = () => isNearLimit(usagePeak() ?? 0);
   const connected = () => store.status() === "connected" || store.demo();
-  onSettled(detailHistory.listen);
+  onSettled(() => bindBrowserEdgeGuard());
+  let syncKeyboardViewport: (() => void) | undefined;
+  const updateLayout = () => {
+    const next = splitViewport.matches;
+    if (!next && split() && window.innerWidth >= 720 && !document.documentElement.hasAttribute("data-tailii-keyboard")) {
+      syncKeyboardViewport?.();
+    }
+    setSplit(
+      resolveSplitLayout({
+        matches: next,
+        currentSplit: split(),
+        keyboardOpen: document.documentElement.hasAttribute("data-tailii-keyboard"),
+        viewportWidth: window.innerWidth,
+      }),
+    );
+  };
   onSettled(() => {
-    const updateLayout = () => setSplit(splitViewport.matches);
     splitViewport.addEventListener("change", updateLayout);
+    window.addEventListener("resize", updateLayout);
     updateLayout();
-    return () => splitViewport.removeEventListener("change", updateLayout);
+    return () => {
+      splitViewport.removeEventListener("change", updateLayout);
+      window.removeEventListener("resize", updateLayout);
+    };
   });
   onSettled(() => directApi.dispose);
   onSettled(() => () => audio.dispose());
@@ -251,87 +271,17 @@ export function App(props: { store: AppStore }) {
       client: !demo && status === "connected" ? store.newSessionSocket() : undefined };
   }, ({ endpoint, demo, client, v }) => directApi.configure(endpoint, demo, client, v));
   createEffect(searchActive, (active) => active ? bindSearchScroll(sidebar) : undefined);
+  onSettled(() => bindFocusInput());
   onSettled(() => {
-    const root = document.documentElement;
-    const fromPointer = () => root.setAttribute("data-tailii-pointer", "");
-    const fromKeyboard = () => root.removeAttribute("data-tailii-pointer");
-    const activation = (event: MouseEvent) => {
-      if (event.detail === 0) fromKeyboard();
-    };
-    document.addEventListener("pointerdown", fromPointer, true);
-    document.addEventListener("keydown", fromKeyboard, true);
-    document.addEventListener("click", activation, true);
+    const keyboard = createKeyboardViewport({
+      onKeyboardChange: (open) => {
+        if (!open) updateLayout();
+      },
+    });
+    syncKeyboardViewport = keyboard.sync;
     return () => {
-      document.removeEventListener("pointerdown", fromPointer, true);
-      document.removeEventListener("keydown", fromKeyboard, true);
-      document.removeEventListener("click", activation, true);
-      fromKeyboard();
-    };
-  });
-  onSettled(() => {
-    const viewport = window.visualViewport;
-    if (!viewport) return;
-    const root = document.documentElement;
-    const touch = window.matchMedia("(pointer: coarse)");
-    let restingHeight = window.innerHeight;
-    let layoutWidth = window.innerWidth;
-    let visibleHeight = Math.floor(viewport.height);
-    let keyboardOpen = false;
-    let settleTimer: number | undefined;
-    const positionSearch = () => {
-      root.style.setProperty("--tailii-search-top", keyboardOpen ? `${viewport.offsetTop}px` : "");
-    };
-    const fitKeyboard = () => {
-      window.clearTimeout(settleTimer);
-      const focused = document.activeElement;
-      const editing = focused?.matches("textarea, input:not([type=radio], [type=checkbox], [type=button]), [contenteditable=true]");
-      const height = window.innerHeight;
-      const width = window.innerWidth;
-      const visible = Math.floor(viewport.height);
-      const resized = visible !== visibleHeight || width !== layoutWidth;
-      if (width !== layoutWidth || (!editing && !keyboardOpen) || height > restingHeight) restingHeight = height;
-      layoutWidth = width;
-      visibleHeight = visible;
-      // ブラウザーの拡大中は通常のレイアウトを保つ。
-      const atNormalScale = Math.abs(viewport.scale - 1) < .01;
-      const keyboardResized = visible < height - 75 || (touch.matches && height < restingHeight - 1);
-      keyboardOpen = atNormalScale && keyboardResized && (!!editing || keyboardOpen);
-      root.toggleAttribute("data-tailii-keyboard", keyboardOpen);
-      root.style.setProperty("--tailii-app-height", keyboardOpen && visible < height ? `${visible}px` : "");
-      root.style.setProperty(
-        "--tailii-keyboard-inset",
-        keyboardOpen && visible < height ? `${Math.max(0, Math.round(height - visible - viewport.offsetTop))}px` : "",
-      );
-      positionSearch();
-      // 検索欄は可視領域の上部に留める。外側の領域をスクロールしてフォーカスを追わない。
-      if (focused && editing && resized && atNormalScale && !focused.matches(".session-search input")) {
-        focused.scrollIntoView({ block: "nearest", inline: "nearest" });
-      }
-      // フォーカスが先に外れても、キーボードが閉じ切るまで下の帯を待たせる。
-      if (!editing && keyboardOpen) {
-        settleTimer = window.setTimeout(() => {
-          keyboardOpen = false;
-          fitKeyboard();
-        }, 480);
-      }
-    };
-    viewport.addEventListener("resize", fitKeyboard);
-    viewport.addEventListener("scroll", positionSearch);
-    window.addEventListener("resize", fitKeyboard);
-    document.addEventListener("focusin", fitKeyboard);
-    const afterFocusChange = () => queueMicrotask(fitKeyboard);
-    document.addEventListener("focusout", afterFocusChange);
-    return () => {
-      viewport.removeEventListener("resize", fitKeyboard);
-      viewport.removeEventListener("scroll", positionSearch);
-      window.removeEventListener("resize", fitKeyboard);
-      document.removeEventListener("focusin", fitKeyboard);
-      document.removeEventListener("focusout", afterFocusChange);
-      window.clearTimeout(settleTimer);
-      root.style.removeProperty("--tailii-app-height");
-      root.style.removeProperty("--tailii-keyboard-inset");
-      root.style.removeProperty("--tailii-search-top");
-      root.removeAttribute("data-tailii-keyboard");
+      syncKeyboardViewport = undefined;
+      keyboard.dispose();
     };
   });
   onSettled(() => bindKeyboardDragDismiss());
@@ -358,7 +308,7 @@ export function App(props: { store: AppStore }) {
     setDirectApiEntry(undefined);
     setSearchActive(false);
     resetPreviews();
-    detailHistory.close();
+    closeDetail();
   });
   let wasDisconnected = false;
   createEffect(() => store.status(), (currentStatus) => {
@@ -467,7 +417,7 @@ export function App(props: { store: AppStore }) {
     seenNoticeIds = currentIds;
   });
   createEffect(() => !!store.detail(), (hasDetail) => {
-    if (!hasDetail && detailOpen()) detailHistory.close();
+    if (!hasDetail && detailOpen()) closeDetail();
   });
   const tails = createMemo(() => store.tailSlots());
   const hiddenNoticeCount = createMemo(() =>
@@ -521,17 +471,8 @@ export function App(props: { store: AppStore }) {
       return;
     }
     void audio.playSfx("tap");
-    const key = item.key;
-    detailHistory.open(() => {
-      if (source === "tail") announceTailOpen(key);
-      showDetail(item);
-    }, () => {
-      const current = store.items().find(row => row.key === key)
-        ?? store.bodySearch().items.find(row => row.key === key);
-      if (!current || plane()) return false;
-      showDetail(current);
-      return true;
-    });
+    if (source === "tail") announceTailOpen(item.key);
+    showDetail(item);
   };
   const togglePinFromList = (item: SessionListItem) => {
     if (store.togglePin(item)) {
@@ -694,7 +635,7 @@ export function App(props: { store: AppStore }) {
                 onAudioSfx={(id) => { void audio.playSfx(id); }}
                 onAudioEvent={(event) => { void audio.notifyEvent(event); }}
                 onClose={() => {
-                  if (store.detail()?.key === item().key) detailHistory.close();
+                  if (store.detail()?.key === item().key) closeDetail();
                 }}
                 onOpenOverlay={invalidatePreviewRequests}
                 onOpenDirectApi={(draft, opener) => openDirectApi({ opener, draft,

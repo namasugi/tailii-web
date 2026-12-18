@@ -5,6 +5,7 @@ import { createPressOrigin } from "../motion/origin";
 import { playSheetMorph, type MorphOrigin, type SheetMorph } from "../motion/sheetMorph";
 import { motionAllowed, springCurve } from "../motion/spring";
 import { SheetContext } from "./sheetContext";
+import { bindSheetCancelGuard, BOTTOM_ANCHORED_SHEET_SELECTOR, isBackdropOutsideSheet } from "./sheetDismissGuard";
 import { bindSheetSwipe } from "./sheetSwipe";
 
 export type SheetDismiss = (after?: () => void) => boolean;
@@ -21,7 +22,6 @@ export interface SheetProps {
   dismissRef?: (dismiss: SheetDismiss) => void;
   swipeToDismiss?: true | "header";
   swipeDownToDismiss?: "header" | "when-body-fits";
-  skipHistory?: boolean;
   preventClose?: boolean;
   /** 同じダイアログをDOMに残し、広い画面では会話列に表示する。 */
   inPane?: () => boolean;
@@ -78,7 +78,7 @@ export function Sheet(props: SheetProps) {
   let timeout: ReturnType<typeof setTimeout> | undefined;
   let beganOnBackdrop = false;
   let swipe: ReturnType<typeof bindSheetSwipe> | undefined;
-  let unregisterHistory: (() => void) | undefined;
+  let cancelGuard: ReturnType<typeof bindSheetCancelGuard> | undefined;
   let previewingBackground = false;
   let revealedBackground = false;
   let morph: SheetMorph | undefined;
@@ -105,13 +105,11 @@ export function Sheet(props: SheetProps) {
     const revealsBackground = isLastSheet() && !revealedBackground;
     if (dialog.open) dialog.close();
     unregisterTopLayerDialog(dialog);
-    unregisterHistory?.();
-    unregisterHistory = undefined;
     return revealsBackground;
   }
 
   function revealAfterClose(): void {
-    // 履歴や外部の状態更新で直接閉じた場合も、次のシートがないときは一覧が見える。
+    // 外部の状態更新で直接閉じた場合も、次のシートがないときは一覧が見える。
     queueMicrotask(() => {
       if (!openSheets.length) revealBackground?.("dismiss");
     });
@@ -135,22 +133,16 @@ export function Sheet(props: SheetProps) {
     delete dialog.dataset.morph;
   }
 
-  const dismiss: SheetDismiss = (after) => dismissWithMode(after, false);
-
-  function dismissWithMode(after?: () => void, immediate = false): boolean {
+  const dismiss: SheetDismiss = (after) => {
     if (!dialog?.open) return false;
-    if (closing) {
-      if (!immediate) return false;
-      finish();
-      return true;
-    }
+    if (closing) return false;
     if (props.preventClose && !after) return false;
     closing = after ?? props.onClose;
     if (isLastSheet() && (!after || previewingBackground)) {
       revealedBackground = true;
       revealBackground?.("dismiss");
     }
-    if (immediate || !motionAllowed()) {
+    if (!motionAllowed()) {
       finish();
       return true;
     }
@@ -187,12 +179,18 @@ export function Sheet(props: SheetProps) {
     // モーションが途中で無効になった場合や、背景タブに移った場合も閉じる。
     timeout = setTimeout(finish, wait);
     return true;
-  }
+  };
 
   function outside(event: MouseEvent): boolean {
-    if (event.target !== dialog) return false;
-    const rect = dialog.getBoundingClientRect();
-    return event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom;
+    return isBackdropOutsideSheet({
+      targetIsDialog: event.target === dialog,
+      clientX: event.clientX,
+      clientY: event.clientY,
+      rect: dialog.getBoundingClientRect(),
+      viewportWidth: window.innerWidth,
+      keyboardOpen: document.documentElement.hasAttribute("data-tailii-keyboard"),
+      isBottomAnchored: dialog.matches(BOTTOM_ANCHORED_SHEET_SELECTOR),
+    });
   }
 
   function present(inPane: boolean): void {
@@ -247,6 +245,7 @@ export function Sheet(props: SheetProps) {
     opener = props.returnFocus ?? (active instanceof HTMLElement ? active : undefined);
     const inPane = props.inPane?.() ?? false;
     const origin = sheetOrigin();
+    cancelGuard = bindSheetCancelGuard(dialog);
     present(inPane);
     // 元の部品が分かるときはそこから開く。分からないときは既定の入り方にする。
     const covered = inPane && openSheets.length > 0;
@@ -290,7 +289,6 @@ export function Sheet(props: SheetProps) {
       window.addEventListener("resize", onLayoutResize);
       reducedMotion?.addEventListener("change", onMotionPreference);
     }
-    if (!props.skipHistory) unregisterHistory = context?.registerHistory((immediate) => dismissWithMode(undefined, immediate));
     let bodyFitsRaf: number | undefined;
     const syncBodyFits = () => {
       if (!body.isConnected) return;
@@ -342,7 +340,7 @@ export function Sheet(props: SheetProps) {
       clearTimeout(timeout);
       if (bodyFitsRaf !== undefined) cancelAnimationFrame(bodyFitsRaf);
       closing = undefined;
-      // 履歴の移動などで途中のまま片付けるときも、動きの後始末（舞台の尻尾を戻すなど）を済ませる。
+      // 外部の状態更新で途中のまま片付けるときも、動きの後始末（舞台の尻尾を戻すなど）を済ませる。
       resetMorph();
       layoutResize?.disconnect();
       if (props.inPane) {
@@ -352,6 +350,8 @@ export function Sheet(props: SheetProps) {
       bodyResize?.disconnect();
       bodyMutation?.disconnect();
       swipe?.dispose();
+      cancelGuard?.dispose();
+      cancelGuard = undefined;
       if (closeDialog()) revealAfterClose();
       restoreFocus();
     };
@@ -366,6 +366,7 @@ export function Sheet(props: SheetProps) {
       data-swipe-down={props.swipeDownToDismiss ? "" : undefined}
       onCancel={(event) => {
         event.preventDefault();
+        if (cancelGuard?.shouldSuppressCancel()) return;
         dismiss();
       }}
       onPointerDown={(event) => { beganOnBackdrop = outside(event); }}

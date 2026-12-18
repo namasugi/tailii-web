@@ -64,6 +64,7 @@ export class SessionActivity {
     question: new Map<string, string>(),
   };
   private readonly processing = new Map<string, boolean>();
+  private readonly processingStartedAt = new Map<string, number>();
   private readonly previews = new Map<string, { frame: PanePreview; snippet?: string }>();
   private readonly apiStatuses = new Map<string, ApiActivity>();
   private readonly counts = new Map<string, number>();
@@ -87,11 +88,22 @@ export class SessionActivity {
           if (id === message.id) this.pending.question.delete(session);
         }
         break;
-      case "session_processing_state":
+      case "session_processing_state": {
+        const wasProcessing = this.processing.get(message.session);
         this.processing.set(message.session, message.active);
-        if (message.active) this.errors.delete(message.session);
-        else if (this.previews.get(message.session)?.frame.active) this.previews.delete(message.session);
+        if (message.active) {
+          this.errors.delete(message.session);
+          if (message.startedAtMs !== undefined) {
+            this.processingStartedAt.set(message.session, Math.min(message.startedAtMs, Date.now()));
+          } else if (wasProcessing === false && !this.processingStartedAt.has(message.session)) {
+            this.processingStartedAt.set(message.session, Date.now());
+          }
+        } else {
+          this.processingStartedAt.delete(message.session);
+          if (this.previews.get(message.session)?.frame.active) this.previews.delete(message.session);
+        }
         break;
+      }
       case "pane_preview": {
         const existing = this.previews.get(message.session);
         if (message.active && this.processing.get(message.session) === false) break;
@@ -126,6 +138,14 @@ export class SessionActivity {
 
   previewFor(session?: string): PanePreview | undefined { return session ? this.previews.get(session)?.frame : undefined; }
 
+  processingStartedAtFor(session?: string): number | undefined {
+    return session ? this.processingStartedAt.get(session) : undefined;
+  }
+
+  markProcessingStarted(session: string, atMs = Date.now()): void {
+    if (!this.processingStartedAt.has(session)) this.processingStartedAt.set(session, atMs);
+  }
+
   status(session?: string): Pick<SessionListItem, "busy" | "turn" | "pendingKind" | "running" | "snippet" | "error"> {
     const preview = session ? this.previews.get(session) : undefined;
     const api = session ? this.apiStatuses.get(session) : undefined;
@@ -147,6 +167,7 @@ export class SessionActivity {
 
   retireRuntime(session: string): void {
     this.processing.delete(session);
+    this.processingStartedAt.delete(session);
     this.previews.delete(session);
     this.apiStatuses.delete(session);
     this.counts.delete(session);
@@ -159,6 +180,7 @@ export class SessionActivity {
     this.pending.approval.clear();
     this.pending.question.clear();
     this.processing.clear();
+    this.processingStartedAt.clear();
     this.previews.clear();
     this.apiStatuses.clear();
     this.counts.clear();

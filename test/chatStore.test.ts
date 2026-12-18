@@ -24,6 +24,7 @@ class TestSocket implements SocketLike {
   close(): void { this.readyState = 3; }
   fail(): void { this.onclose?.({} as CloseEvent); }
   deliver(event: ControlMessage): void { this.onmessage?.(new MessageEvent("message", { data: JSON.stringify(event) })); }
+  raw(data: string): void { this.onmessage?.(new MessageEvent("message", { data })); }
 
   last<T extends ControlMessage["type"]>(type: T): MessageOf<T> {
     const value = [...this.sent].reverse().find(item => item.type === type);
@@ -800,6 +801,115 @@ describe("会話のライブ表示", () => {
       expect(store.detail()?.sessionId).toBe("real-uuid-1");
       expect(store.detail()?.title).toBe("自動生成された会話タイトル");
       expect(store.detailToken()).toBe(tokenBefore);
+    } finally { store.dispose(); }
+  });
+
+  it("フラット形式の tool_activity が履歴ページとライブ受信の両方でタイムラインと liveActivity に反映される", async () => {
+    const { store, socket } = setup();
+    try {
+      const row = item("chat-todo", "claude");
+      store.openDetail(row);
+      const reattach = await reachAttach(socket, row, [
+        JSON.stringify({
+          type: "tool_activity", v: 1, id: "t-hist-todo", name: "TodoWrite", label: "Todoを更新しました",
+          todos: [{ content: "設計", status: "completed" }, { content: "実装", status: "in_progress" }],
+        }),
+      ]);
+      socket.deliver(stopList(reattach.id, row));
+      await Promise.resolve();
+
+      expect(store.chat.rows()).toEqual([{
+        kind: "tool",
+        id: "t-hist-todo",
+        tool: {
+          id: "t-hist-todo", name: "TodoWrite", label: "Todoを更新しました",
+          todos: [{ content: "設計", status: "completed" }, { content: "実装", status: "in_progress" }],
+        },
+      }]);
+
+      socket.deliver({ type: "session_processing_state", v: 2, session: "chat-todo", active: true, startedAtMs: Date.now() - 15_000 });
+      socket.raw(JSON.stringify({
+        type: "tool_activity", v: 1, id: "t-live-bash", name: "Bash", label: "実行 npm test", command: "npm test",
+      }) + "\n");
+      expect(store.chat.rows()).toHaveLength(2);
+      expect(store.chat.liveActivity()).toMatchObject({
+        active: true, phase: "tool", lastToolLabel: "実行 npm test", toolCount: 1,
+      });
+    } finally { store.dispose(); }
+  });
+
+  it("session_processing_state.startedAtMs を引き継ぎ、会話の閉じ直しでタイマーが 0s に戻らず、startedAtMs 欠落時は現在時刻を捏造しない", async () => {
+    const { store, socket } = setup();
+    try {
+      const turnStart = Date.now() - 45_000;
+      const row = item("agy-timer", "agy");
+
+      // 会話を開く前にホストから処理中と開始時刻を受け取る
+      socket.deliver({ type: "session_processing_state", v: 2, session: "agy-timer", active: true, startedAtMs: turnStart });
+      store.openDetail({ ...row, busy: true });
+      expect(store.chat.liveActivity().active).toBe(true);
+      expect(store.chat.liveActivity().startedAt).toBe(turnStart);
+
+      const attach1 = await reachAttach(socket, row);
+      socket.deliver(stopList(attach1.id, row));
+      await Promise.resolve();
+      socket.deliver({ type: "session_processing_state", v: 2, session: "agy-timer", active: true, startedAtMs: turnStart });
+      socket.raw(JSON.stringify({ type: "tool_activity", v: 1, id: "t-1", name: "Bash", label: "npm test" }) + "\n");
+      expect(store.chat.liveActivity()).toMatchObject({
+        active: true, phase: "tool", startedAt: turnStart, toolCount: 1, lastToolLabel: "npm test",
+      });
+
+      // 一度閉じて開き直しても startedAt・phase・toolCount を維持する
+      store.closeDetail();
+      store.openDetail({ ...row, busy: true });
+      expect(store.chat.liveActivity()).toMatchObject({
+        active: true, phase: "tool", startedAt: turnStart, toolCount: 1, lastToolLabel: "npm test",
+      });
+
+      // WS 切断等で active: false を取りこぼした場合でも、busy: false の会話を開けば古い進行中状態を破棄して誤復元しない
+      store.closeDetail();
+      store.openDetail({ ...row, busy: false });
+      expect(store.chat.liveActivity().active).toBe(false);
+      expect(store.chat.liveActivity().startedAt).toBeUndefined();
+
+      // 閉じている間に active: false が届いたら保存済みの進行中状態を消す
+      store.openDetail({ ...row, busy: true });
+      const attach2 = await reachAttach(socket, row);
+      socket.deliver(stopList(attach2.id, row));
+      await Promise.resolve();
+      socket.deliver({ type: "session_processing_state", v: 2, session: "agy-timer", active: true, startedAtMs: turnStart });
+      store.closeDetail();
+      socket.deliver({ type: "session_processing_state", v: 2, session: "agy-timer", active: false });
+      store.openDetail(row);
+      expect(store.chat.liveActivity().active).toBe(false);
+      expect(store.chat.liveActivity().startedAt).toBeUndefined();
+
+      // 旧ホスト（startedAtMs なし）で途中参加した場合は Date.now() を捏造しない
+      const legacy = item("agy-legacy", "agy");
+      store.openDetail({ ...legacy, busy: true });
+      expect(store.chat.liveActivity().active).toBe(true);
+      expect(store.chat.liveActivity().startedAt).toBeUndefined();
+      const attachLegacy = await reachAttach(socket, legacy);
+      socket.deliver(stopList(attachLegacy.id, legacy));
+      await Promise.resolve();
+      socket.deliver({ type: "session_processing_state", v: 2, session: "agy-legacy", active: true });
+      expect(store.chat.liveActivity().active).toBe(true);
+      expect(store.chat.liveActivity().startedAt).toBeUndefined();
+    } finally { store.dispose(); }
+  });
+
+  it("会話を開いた直後に SessionActivity のライブ pane_preview を初期シードする", async () => {
+    const { store, socket } = setup();
+    try {
+      const row = item("chat-preview", "claude");
+      const frame = {
+        type: "pane_preview", v: 2, session: "chat-preview", seq: 7, active: true,
+        text: "✢ Thinking… (42s · esc to interrupt)",
+      } as const;
+      socket.deliver(frame);
+      store.openDetail({ ...row, busy: true });
+      expect(store.chat.preview()).toEqual(frame);
+      expect(store.chat.previewFresh()).toBe(true);
     } finally { store.dispose(); }
   });
 });

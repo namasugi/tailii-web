@@ -52,4 +52,15 @@ describe("chatToolGroup", () => {
     expect(summary.text).toContain("1件のファイルを変更");
     expect(summary.text).toContain("1件を読み取り");
   });
+
+  it("TodoWrite / update_steps / TaskCreate / TaskUpdate を Todo 更新として要約する", () => {
+    const summary = summarizeToolGroup([
+      { id: "1", name: "TodoWrite", label: "Todoを更新しました" },
+      { id: "2", name: "update_steps", label: "手順を更新しました" },
+      { id: "3", name: "TaskCreate", label: "タスクを作成" },
+      { id: "4", name: "TaskUpdate", label: "タスクを更新" },
+    ]);
+    expect(summary.count).toBe(4);
+    expect(summary.text).toBe("Todoを更新");
+  });
 });

@@ -8,7 +8,7 @@
 }
 .media-host::backdrop { background: rgb(10 9 8 / .78); }
 .media-host[data-mode="expanded"] {
-  inset: 0;
+  inset: var(--tailii-app-top, 0px) 0 auto;
   margin: 0 auto;
   padding: var(--safe-top, 0px) 0 0;
   width: min(100%, 460px);

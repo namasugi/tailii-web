@@ -337,6 +337,84 @@
 }
 .chat-tool-diff-stat { font-size: 11px; color: var(--you); }
 .chat-tool-diff { margin-top: 4px; border-top: 1px solid var(--line); padding-top: 4px; }
+.chat-tool-summary {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.chat-tool-todo-progress {
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  color: var(--ok);
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+.chat-tool-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  font: 800 10px/1.5 var(--mono-font);
+  letter-spacing: .02em;
+}
+.chat-tool-badge--denial {
+  border-color: color-mix(in srgb, var(--run) 55%, var(--line));
+  color: var(--run);
+}
+.chat-tool-badge--failed {
+  border-color: color-mix(in srgb, var(--err) 60%, var(--line));
+  color: var(--err);
+}
+.chat-tool-todos {
+  margin: 6px 0 2px;
+  padding: 8px 10px;
+  list-style: none;
+  display: grid;
+  gap: 6px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface-live) 88%, var(--bg));
+}
+.chat-tool-todo {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--bone);
+}
+.chat-tool-todo-box {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+  border: 1px solid var(--muted);
+  font: 900 10px/1 var(--mono-font);
+  color: var(--muted);
+}
+.chat-tool-todo-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.chat-tool-todo[data-status="completed"] .chat-tool-todo-box {
+  border-color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 18%, transparent);
+  color: var(--ok);
+}
+.chat-tool-todo[data-status="completed"] .chat-tool-todo-text {
+  color: var(--muted);
+}
+.chat-tool-todo[data-status="in_progress"] .chat-tool-todo-box {
+  border-color: var(--run);
+  background: color-mix(in srgb, var(--run) 18%, transparent);
+  color: var(--run);
+}
+.chat-tool-todo[data-status="in_progress"] .chat-tool-todo-text {
+  font-weight: 800;
+  color: var(--bone);
+}
 .chat-sheet :is(.chat-pin, .chat-send, .chat-older button, .chat-newer button, .chat-jump-latest) { -webkit-tap-highlight-color: transparent; }
 .chat-icon {
   display: block;
@@ -452,6 +530,60 @@
   clip-path: polygon(7px 0, 100% 0, calc(100% - 6px) 100%, 0 100%);
 }
 .chat-line[data-role="system"] { color: var(--muted); }
+.chat-line.chat-peer {
+  margin-right: 16px;
+  border-left: 3px solid color-mix(in srgb, var(--ok) 68%, var(--line));
+  background: color-mix(in srgb, var(--ok) 6%, var(--surface));
+  color: var(--bone);
+}
+.chat-line.chat-peer[data-peer="subagentReport"] {
+  border-left-color: color-mix(in srgb, var(--run) 75%, var(--line));
+  background: color-mix(in srgb, var(--run) 5%, var(--surface));
+}
+.chat-line.chat-peer[data-peer="idleNotice"] {
+  border-left-color: color-mix(in srgb, var(--muted) 65%, var(--line));
+  background: color-mix(in srgb, var(--surface-live) 88%, var(--bg));
+}
+.chat-peer-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 5px;
+  font: 800 11.5px/1.35 var(--mono-font);
+  color: var(--ok);
+}
+.chat-line.chat-peer[data-peer="subagentReport"] .chat-peer-header {
+  color: var(--run);
+}
+.chat-line.chat-peer[data-peer="idleNotice"] .chat-peer-header {
+  margin-bottom: 0;
+  color: var(--muted);
+}
+.chat-line.chat-peer[data-peer="idleNotice"]:has(.md-body) .chat-peer-header {
+  margin-bottom: 5px;
+}
+.chat-peer-icon { flex: none; }
+.chat-peer-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.chat-peer-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 32px;
+  margin-top: 6px;
+  padding: 2px 8px 2px 4px;
+  border: 1px solid var(--line);
+  background: var(--surface-live);
+  color: var(--run);
+  font-size: 12px;
+  font-weight: 800;
+}
+.chat-peer-toggle:hover {
+  border-color: var(--run);
+  background: color-mix(in srgb, var(--run) 10%, var(--surface-live));
+}
 .chat-speaker { font: 700 10px/1.3 var(--mono-font); opacity: .82; }
 .chat-tool { padding: 5px 8px; font-size: 12px; color: var(--muted); border-left: 1px solid var(--line); }
 .chat-tool p, .chat-tool summary { overflow-wrap: anywhere; }

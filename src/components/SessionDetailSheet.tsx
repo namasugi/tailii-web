@@ -27,6 +27,13 @@ import {
   shouldExpandHistory,
   sliceHistoryWindow,
 } from "../domain/chatHistoryWindow";
+import {
+  agentShortId,
+  peerHeaderBase,
+  shouldCollapseSubagentReport,
+  subagentReportPreview,
+  type ChatPeerMeta,
+} from "../domain/chatMessagePresentation";
 import type { ChatReviewReceipt, ChatRow } from "../domain/chatTimeline";
 import { groupChatDisplayRows, summarizeToolGroup } from "../domain/chatToolGroup";
 import { filterFolderName } from "../domain/filterTabs";
@@ -1044,7 +1051,6 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
     });
   }
 
-  // 会話本体の履歴は、一覧から開いた時点で登録している。
   return (
     <>
     <Sheet
@@ -1053,7 +1059,6 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
       onClose={props.onClose}
       inPane={props.inPane}
       swipeToDismiss
-      skipHistory
       origin={sessionOrigin}
       headerClass="sheet-header chat-topbar"
       header={(dismiss) => (
@@ -1170,6 +1175,7 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
                           <li class="chat-tool">
                             <ToolActivityDetails
                               tool={tool}
+                              defaultOpen={Boolean(tool.todos?.length)}
                               onOpenPath={openHostTargetPath}
                               onOpenUrl={openWebUrl}
                             />
@@ -1187,6 +1193,7 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
                 <li class="chat-tool" data-row-key={toolRow().rowKey}>
                   <ToolActivityDetails
                     tool={toolRow().tool}
+                    defaultOpen={Boolean(toolRow().tool.todos?.length)}
                     onOpenPath={openHostTargetPath}
                     onOpenUrl={openWebUrl}
                   />
@@ -1220,17 +1227,33 @@ export function SessionDetailSheet(props: SessionDetailSheetProps) {
             }
             const textRow = () => row() as Extract<typeof cur, { kind: "text" }>;
             return (
-              <li class="chat-line" data-row-key={key} data-role={textRow().role}>
-                <span class={textRow().role === "system" ? "chat-speaker" : "visually-hidden"}>
-                  {textRow().role === "user" ? t("あなた", "You") : textRow().role === "assistant" ? agentLabel(props.item.agent) : t("通知", "Notice")}
-                </span>
-                <MarkdownContent
-                  text={textRow().text}
-                  streaming={!textRow().eof}
-                  streamingLabel={ready() && !props.item.recovery ? t("応答中", "Responding") : t("最後に受信した応答", "Last received response")}
-                  onOpenUrl={openWebUrl}
-                />
-              </li>
+              <Show
+                when={textRow().peer}
+                fallback={
+                  <li class="chat-line" data-row-key={key} data-role={textRow().role}>
+                    <span class={textRow().role === "system" ? "chat-speaker" : "visually-hidden"}>
+                      {textRow().role === "user" ? t("あなた", "You") : textRow().role === "assistant" ? agentLabel(props.item.agent) : t("通知", "Notice")}
+                    </span>
+                    <MarkdownContent
+                      text={textRow().text}
+                      streaming={!textRow().eof}
+                      streamingLabel={ready() && !props.item.recovery ? t("応答中", "Responding") : t("最後に受信した応答", "Last received response")}
+                      onOpenUrl={openWebUrl}
+                    />
+                  </li>
+                }
+              >
+                {peer => (
+                  <ChatPeerRow
+                    rowKey={key}
+                    peer={peer()}
+                    text={textRow().text}
+                    streaming={!textRow().eof}
+                    streamingLabel={ready() && !props.item.recovery ? t("応答中", "Responding") : t("最後に受信した応答", "Last received response")}
+                    onOpenUrl={openWebUrl}
+                  />
+                )}
+              </Show>
             );
           }}</For>
           <Show when={tailSkip() > 0}>
@@ -1673,24 +1696,71 @@ function revokeBlobUrl(url?: string): void {
   if (url && url.startsWith("blob:")) URL.revokeObjectURL(url);
 }
 
+function toolDenialLabel(denial: string): string {
+  switch (denial) {
+    case "user-rejected": return t("拒否", "Rejected");
+    case "interrupted": return t("中断", "Interrupted");
+    case "cancelled": return t("取消", "Cancelled");
+    default: return t("未実行", "Not run");
+  }
+}
+
+function toolOutcomeFailureLabel(outcome?: Extract<ChatRow, { kind: "tool" }>["tool"]["outcome"]): string | undefined {
+  if (outcome === "failed") return t("失敗", "Failed");
+  if (outcome === "connection_failed") return t("接続失敗", "Connection failed");
+  return undefined;
+}
+
 function ToolActivityDetails(props: {
   tool: Extract<ChatRow, { kind: "tool" }>["tool"];
+  defaultOpen?: boolean;
   onOpenPath: (path: string) => void;
   onOpenUrl?: (url: string) => void;
 }) {
-  const [expanded, setExpanded] = createSignal(false);
+  const initialOpen = Boolean(props.defaultOpen);
+  const [expanded, setExpanded] = createSignal(initialOpen);
+  const todoProgress = () => {
+    const todos = props.tool.todos;
+    if (!todos?.length) return undefined;
+    const completed = todos.filter(todo => todo.status === "completed").length;
+    return `${completed}/${todos.length}`;
+  };
+  const outcomeFailure = () => toolOutcomeFailureLabel(props.tool.outcome);
   return (
-    <details onToggle={event => setExpanded(event.currentTarget.open)}>
+    <details open={initialOpen} onToggle={event => setExpanded(event.currentTarget.open)}>
       <summary>
-        <span>{props.tool.label}</span>
-        <Show when={props.tool.addedLines || props.tool.removedLines}>
-          <span class="mono chat-tool-diff-stat">
-            {props.tool.addedLines ? ` +${props.tool.addedLines}` : ""}
-            {props.tool.removedLines ? ` −${props.tool.removedLines}` : ""}
-          </span>
-        </Show>
+        <span class="chat-tool-summary">
+          <span>{props.tool.label}</span>
+          <Show when={todoProgress()}>
+            {progress => <span class="mono chat-tool-todo-progress">{progress()}</span>}
+          </Show>
+          <Show when={props.tool.addedLines || props.tool.removedLines}>
+            <span class="mono chat-tool-diff-stat">
+              {props.tool.addedLines ? ` +${props.tool.addedLines}` : ""}
+              {props.tool.removedLines ? ` −${props.tool.removedLines}` : ""}
+            </span>
+          </Show>
+          <Show when={props.tool.denial}>
+            {denial => <span class="chat-tool-badge chat-tool-badge--denial">{toolDenialLabel(denial())}</span>}
+          </Show>
+          <Show when={outcomeFailure()}>
+            {label => <span class="chat-tool-badge chat-tool-badge--failed">{label()}</span>}
+          </Show>
+        </span>
       </summary>
       <Show when={expanded()}>
+        <Show when={props.tool.todos?.length}>
+          <ul class="chat-tool-todos" aria-label={t("タスクリスト", "Task list")}>
+            <For each={props.tool.todos}>{todo => (
+              <li class="chat-tool-todo" data-status={todo.status}>
+                <span class="chat-tool-todo-box" aria-hidden="true">
+                  {todo.status === "completed" ? "✓" : todo.status === "in_progress" ? "▸" : ""}
+                </span>
+                <span class="chat-tool-todo-text">{todo.content}</span>
+              </li>
+            )}</For>
+          </ul>
+        </Show>
         <Show when={props.tool.file}>
           {file => (
             <button type="button" class="chat-inline-link mono" onClick={() => props.onOpenPath(file())}>
@@ -1727,6 +1797,60 @@ function ToolActivityDetails(props: {
         </Show>
       </Show>
     </details>
+  );
+}
+
+function ChatPeerRow(props: {
+  rowKey: string;
+  peer: ChatPeerMeta;
+  text: string;
+  streaming: boolean;
+  streamingLabel: string;
+  onOpenUrl?: (url: string) => void;
+}) {
+  const [expanded, setExpanded] = createSignal(false);
+  const iconName = () => props.peer.kind === "subagentReport"
+    ? "file-text"
+    : props.peer.kind === "idleNotice"
+      ? "clock"
+      : "messages";
+  const collapsible = () => props.peer.kind === "subagentReport" && !props.streaming && shouldCollapseSubagentReport(props.text);
+  const displayedText = () => collapsible() && !expanded() ? subagentReportPreview(props.text) : props.text;
+  return (
+    <li class="chat-line chat-peer" data-row-key={props.rowKey} data-peer={props.peer.kind}>
+      <div class="chat-peer-header">
+        <ApiIcon name={iconName()} size={14} class="chat-peer-icon" />
+        <span class="chat-peer-title">
+          {peerHeaderBase(props.peer)}
+          <Show when={agentShortId(props.peer)}>
+            {id => <span class="mono" aria-hidden="true"> · {id()}</span>}
+          </Show>
+        </span>
+      </div>
+      <Show when={displayedText()}>
+        <MarkdownContent
+          text={displayedText()}
+          streaming={props.streaming}
+          streamingLabel={props.streamingLabel}
+          onOpenUrl={props.onOpenUrl}
+        />
+      </Show>
+      <Show when={collapsible()}>
+        <button
+          type="button"
+          class="chat-peer-toggle"
+          aria-expanded={expanded() ? "true" : "false"}
+          onClick={() => setExpanded(value => !value)}
+        >
+          <ApiIcon name={expanded() ? "chevron-down" : "chevron-right"} size={14} />
+          <span>
+            {expanded()
+              ? t("たたむ", "Collapse")
+              : t(`全文を表示（${props.text.length} 文字）`, `Show full report (${props.text.length} chars)`)}
+          </span>
+        </button>
+      </Show>
+    </li>
   );
 }
 

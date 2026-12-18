@@ -1,6 +1,7 @@
 import type { ChatRole, ChatTool, ControlMessage, MessageOf } from "../protocol/messages";
 import type { ChatImageAvailable } from "../protocol/workspaceWire";
 import { decodeWireMessage } from "../protocol/wsClient";
+import { presentChatMessage, type ChatPeerMeta } from "./chatMessagePresentation";
 import type { ReviewDeck, ReviewResult } from "./reviewCards";
 
 export interface ChatReviewReceipt {
@@ -10,7 +11,7 @@ export interface ChatReviewReceipt {
 }
 
 export type ChatRow =
-  | { kind: "text"; id: string; role: ChatRole; text: string; eof: boolean }
+  | { kind: "text"; id: string; role: ChatRole; text: string; eof: boolean; peer?: ChatPeerMeta }
   | { kind: "tool"; id: string; tool: ChatTool }
   | { kind: "image"; id: string; image: ChatImageAvailable }
   | { kind: "review"; id: string; receipt: ChatReviewReceipt };
@@ -23,12 +24,28 @@ export class ChatTimeline {
   private readonly reviewEchoes = new Map<string, string>();
   private reviewCount = 0;
 
+  private presentRow(row: ChatRow): ChatRow | undefined {
+    if (row.kind !== "text") return row;
+    if (row.peer !== undefined) return row;
+    if (!row.text) return undefined;
+    const presented = presentChatMessage(row.role, row.text);
+    if (!presented) return undefined;
+    if (!presented.text && !presented.peer) return undefined;
+    if (presented.role === row.role && presented.text === row.text && !presented.peer) return row;
+    return {
+      ...row,
+      role: presented.role,
+      text: presented.text,
+      ...(presented.peer ? { peer: presented.peer } : {}),
+    };
+  }
+
   list(): ChatRow[] {
     if (this.reviewCount === 0) {
       const out: ChatRow[] = [];
       for (const row of this.rows.values()) {
-        if (row.kind === "text" && !row.text) continue;
-        out.push(row);
+        const presented = this.presentRow(row);
+        if (presented) out.push(presented);
       }
       return out;
     }
@@ -42,7 +59,7 @@ export class ChatTimeline {
       if (row.kind !== "review") continue;
       const expected = row.receipt.result.text.replaceAll("\r\n", "\n").trim();
       if (!expected) continue;
-      const matches = (entry?: ChatRow) => entry?.kind === "text" && entry.role === "user" && entry.eof
+      const matches = (entry?: ChatRow) => entry?.kind === "text" && entry.role === "user" && !entry.peer && entry.eof
         && entry.text.replaceAll("\r\n", "\n").trim() === expected;
       const prior = this.reviewEchoes.get(id);
       if (prior && !echoes.has(prior) && matches(this.rows.get(prior))) {
@@ -56,7 +73,7 @@ export class ChatTimeline {
       if (!expected) continue;
       // 受領本文が同じ結果を繰り返す場合は、未対応の最新の発言を1つずつ使う。
       const match = newest.find(([key, entry]) => !echoes.has(key) && entry.kind === "text" && entry.role === "user"
-        && entry.eof && entry.text.replaceAll("\r\n", "\n").trim() === expected);
+        && !entry.peer && entry.eof && entry.text.replaceAll("\r\n", "\n").trim() === expected);
       if (!match) continue;
       this.reviewEchoes.set(id, match[0]);
       echoes.set(match[0], row);
@@ -65,8 +82,9 @@ export class ChatTimeline {
     return records.flatMap(([key, row]) => {
       const receipt = echoes.get(key);
       if (receipt) return [receipt];
-      if (assigned.has(key) || (row.kind === "text" && !row.text)) return [];
-      return [row];
+      if (assigned.has(key)) return [];
+      const presented = this.presentRow(row);
+      return presented ? [presented] : [];
     });
   }
 
@@ -140,8 +158,8 @@ export class ChatTimeline {
     }
     for (const event of aliases) this.mergeAliases(event);
     const incoming = new Map<string, ChatRow>();
-    for (const row of page.list()) {
-      if (row.kind === "review") continue;
+    for (const row of page.rows.values()) {
+      if (row.kind === "review" || (row.kind === "text" && !row.text && !row.peer)) continue;
       const key = row.kind === "tool" ? `tool:${row.id}` : row.kind === "image" ? `image:${row.id}` : this.streamKey(row.id);
       const prior = this.rows.get(key);
       if (!prior) incoming.set(key, row);
@@ -158,7 +176,7 @@ export class ChatTimeline {
   oldestAnchor(skipKeys?: ReadonlySet<string>): Anchor | undefined {
     for (const row of this.rows.values()) {
       if (row.kind === "text") {
-        if (!row.text) continue;
+        if (!row.text && !row.peer) continue;
         if (skipKeys?.has(`s:${row.id}`)) continue;
         return { beforeStreamId: row.id };
       }
@@ -182,7 +200,7 @@ export class ChatTimeline {
     this.reviewCount = 0;
     for (const row of rows) {
       if (row.kind === "text") {
-        if (!row.text || !row.eof) continue;
+        if (!row.eof || (!row.text && !row.peer)) continue;
         this.rows.set(`text:${row.id}`, row);
       } else if (row.kind === "tool") {
         this.rows.set(`tool:${row.id}`, row);
